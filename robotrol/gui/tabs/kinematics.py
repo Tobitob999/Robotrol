@@ -126,18 +126,17 @@ class TcpKinematicsPanel(ttk.Frame):
 
     def _get_dh_defaults(self) -> List[Tuple[float, float, float, float]]:
         """Return DH rows (alpha, a, d, theta_off) in deg/mm."""
-        try:
-            from robotrol.kinematics.dh_model import DHModel
-            # Try loading a default model to get rows
-            model = DHModel()
-            rows = model.dh_rows_mm_deg
-            if len(rows) == 6:
-                return [
-                    (r["alpha_deg"], r["a_mm"], r["d_mm"], r["theta_offset_deg"])
-                    for r in rows
-                ]
-        except (ImportError, AttributeError, KeyError):
-            pass
+        dh = getattr(self.app, "dh", None)
+        if dh is not None:
+            try:
+                rows = dh.dh_rows
+                if len(rows) == 6:
+                    return [
+                        (r["alpha_deg"], r["a_mm"], r["d_mm"], r["theta_offset_deg"])
+                        for r in rows
+                    ]
+            except (AttributeError, KeyError):
+                pass
 
         # Fallback from geometry
         L1 = float(self.geom.get("L1", 240.0))
@@ -273,6 +272,19 @@ class TcpKinematicsPanel(ttk.Frame):
         """Alias used by gamepad proxies."""
         self.pose_to_mask_only()
 
+    def update_geom(self, geom: Dict[str, float]) -> None:
+        """Reinitialize IK and refresh DH table after profile change."""
+        if not geom:
+            return
+        self.geom = dict(geom)
+        try:
+            from robotrol.kinematics.ik import IK6
+            self.ik = IK6(self.geom)
+        except (ImportError, KeyError) as exc:
+            logger.warning("IK reinit failed after geom update: %s", exc)
+            self.ik = None
+        self.refresh_dh_table()
+
     # ==================================================================
     #  IK solve helpers
     # ==================================================================
@@ -323,7 +335,14 @@ class TcpKinematicsPanel(ttk.Frame):
     # ==================================================================
 
     def _run(self) -> None:
-        """Generate G-code preview for the RET -> TAR -> RET sequence."""
+        """Generate G-code preview: RET -> TAR [-> WORK -> TAR] -> RET.
+
+        anchor_mode controls what the mask inputs represent:
+          "target"  : mask = work target; retreat = target - u*D_ret
+          "retreat" : mask = retreat point; target = retreat + u*D_ret
+          "zero"    : same as "target"
+        D_work > 0 adds an extra WORK waypoint past the target.
+        """
         if self.ik is None:
             messagebox.showwarning("IK", "IK solver not available.")
             return
@@ -355,16 +374,44 @@ class TcpKinematicsPanel(ttk.Frame):
         if self.invert_u.get():
             u = [-c for c in u]
 
-        # Target, retreat, zero positions
-        target = [x, y, z]
-        retreat = [x - u[0] * d_ret, y - u[1] * d_ret, z - u[2] * d_ret]
+        # Resolve anchor_mode: determine target and retreat from mask
+        anchor = self.anchor_mode.get()
+        if anchor == "retreat":
+            # mask = retreat; target is D_ret past the retreat point
+            retreat = [x, y, z]
+            target = [x + u[0] * d_ret, y + u[1] * d_ret, z + u[2] * d_ret]
+        else:
+            # "target" or "zero": mask = target
+            target = [x, y, z]
+            retreat = [x - u[0] * d_ret, y - u[1] * d_ret, z - u[2] * d_ret]
+
+        # Work point: D_work past the target along tool axis
+        work = [target[0] + u[0] * d_work,
+                target[1] + u[1] * d_work,
+                target[2] + u[2] * d_work]
+
+        # Build waypoint list
+        if d_work > 1e-6:
+            waypoints = [
+                ("RET", retreat),
+                ("TAR", target),
+                ("WORK", work),
+                ("TAR", target),
+                ("RET", retreat),
+            ]
+        else:
+            waypoints = [
+                ("RET", retreat),
+                ("TAR", target),
+                ("RET", retreat),
+            ]
 
         # IK solve for each waypoint
         lims = self._limits()
         lines: List[str] = []
         bad_mask: List[bool] = []
 
-        for label, pos in [("RET", retreat), ("TAR", target), ("RET", retreat)]:
+        for label, pos in waypoints:
             try:
                 result = self.ik.solve_xyz(
                     pos[0], pos[1], pos[2],
@@ -382,7 +429,7 @@ class TcpKinematicsPanel(ttk.Frame):
                 lines.append(f"; {label} -- IK FAILED: {exc}")
                 bad_mask.append(True)
 
-        # Gripper commands
+        # Gripper commands inserted after the first TAR gcode
         if self.use_gripper.get():
             pause_before = self.grip_pause_before_ms.get()
             pause_after = self.grip_pause_after_ms.get()
@@ -393,7 +440,7 @@ class TcpKinematicsPanel(ttk.Frame):
             grip_lines.append(f"M3 S{grip_val}")
             if pause_after > 0:
                 grip_lines.append(f"G4 P{pause_after / 1000.0:.3f}")
-            # Insert after target (index 3 = after TAR gcode)
+            # Index 3 = after first TAR gcode ("; TAR" at 2, gcode at 3)
             for gl in reversed(grip_lines):
                 lines.insert(3, gl)
                 bad_mask.insert(3, False)
@@ -465,12 +512,363 @@ class TcpKinematicsPanel(ttk.Frame):
         lines = getattr(self, "_last_preview_lines", None)
         if not lines:
             return
-        queue_add = getattr(self.app, "add_to_queue", None)
+        queue_add = (
+            getattr(self.app, "enqueue", None)
+            or getattr(self.app, "add_to_queue", None)
+        )
         if callable(queue_add):
             for ln in lines:
                 stripped = ln.strip()
                 if stripped and not stripped.startswith(";"):
                     queue_add(stripped)
+
+    # ==================================================================
+    #  DLS iterative IK (v7.3 parity) + move_tcp_pose / preview_tcp_gcode
+    # ==================================================================
+
+    def _dh_axes(self) -> List[str]:
+        """Return joint axes in DH order from the active model (fallback to AXES)."""
+        dh = getattr(self.app, "dh", None)
+        if dh is not None:
+            try:
+                rows = dh.dh_rows
+                axes = [str(r.get("axis", "")).strip().upper() for r in rows]
+                axes = [a for a in axes if a]
+                if axes:
+                    return axes
+            except Exception:
+                pass
+        return list(AXES)
+
+    def _task_from_joints_ssot(
+        self, joints: List[float]
+    ) -> Tuple[List[float], List[List[float]]]:
+        """FK using the SSOT DH model (post-transform aware) instead of UI table.
+
+        Mirrors v7.3 ``TcpKinematicsFrame._task_from_joints`` so the iterative
+        IK uses the same kinematic model as the FK display.
+        """
+        dh = getattr(self.app, "dh", None)
+        if dh is None:
+            return self._task_from_joints(joints)
+        try:
+            dh_rows = dh.dh_rows
+        except Exception:
+            return self._task_from_joints(joints)
+
+        dh_axes = self._dh_axes()
+        post = {}
+        try:
+            post = dh.post_transform or {}
+        except Exception:
+            post = {}
+        offsets = post.get("sim_theta_offset_deg", {}) or {}
+        scales = post.get("sim_theta_scale", {}) or {}
+
+        T = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+        for i, ax in enumerate(dh_axes):
+            row = dh_rows[i] if i < len(dh_rows) else {}
+            alpha = float(row.get("alpha_deg", 0.0))
+            a = float(row.get("a_mm", 0.0))
+            d = float(row.get("d_mm", 0.0))
+            theta_off = float(row.get("theta_offset_deg", 0.0))
+            machine = float(joints[i]) if i < len(joints) else 0.0
+            scale = float(scales.get(ax, 1.0))
+            offset = float(offsets.get(ax, 0.0))
+            model_joint = machine * scale + offset
+            th = model_joint + theta_off
+            Ti = self._dh_transform(th, alpha, a, d)
+            T = self._mat_mul(T, Ti)
+
+        x, y, z = T[0][3], T[1][3], T[2][3]
+        if bool(post.get("mirror_x")):
+            x = -x
+        R = [
+            [T[0][0], T[0][1], T[0][2]],
+            [T[1][0], T[1][1], T[1][2]],
+            [T[2][0], T[2][1], T[2][2]],
+        ]
+        return [x, y, z], R
+
+    # ── small matrix helpers ─────────────────────────────────────────
+
+    @staticmethod
+    def _transpose(mat: List[List[float]]) -> List[List[float]]:
+        return [list(row) for row in zip(*mat)]
+
+    @staticmethod
+    def _mat_mul_generic(a: List[List[float]], b: List[List[float]]) -> List[List[float]]:
+        rows, mid, cols = len(a), len(b), len(b[0])
+        out = [[0.0] * cols for _ in range(rows)]
+        for i in range(rows):
+            for j in range(cols):
+                out[i][j] = sum(a[i][k] * b[k][j] for k in range(mid))
+        return out
+
+    @staticmethod
+    def _mat_add_diag(mat: List[List[float]], val: float) -> List[List[float]]:
+        out = [row[:] for row in mat]
+        for i in range(min(len(out), len(out[0]))):
+            out[i][i] += val
+        return out
+
+    @staticmethod
+    def _mat3_mul(a: List[List[float]], b: List[List[float]]) -> List[List[float]]:
+        return [
+            [sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)]
+            for i in range(3)
+        ]
+
+    @staticmethod
+    def _mat3_transpose(a: List[List[float]]) -> List[List[float]]:
+        return [[a[c][r] for c in range(3)] for r in range(3)]
+
+    @staticmethod
+    def _so3_log(R: List[List[float]]) -> List[float]:
+        tr = R[0][0] + R[1][1] + R[2][2]
+        cos_theta = max(-1.0, min(1.0, (tr - 1.0) * 0.5))
+        theta = math.acos(cos_theta)
+        if theta < 1e-8:
+            return [0.0, 0.0, 0.0]
+        if abs(math.pi - theta) < 1e-4:
+            x = math.sqrt(max(0.0, (R[0][0] + 1.0) * 0.5))
+            y = math.sqrt(max(0.0, (R[1][1] + 1.0) * 0.5))
+            z = math.sqrt(max(0.0, (R[2][2] + 1.0) * 0.5))
+            x = math.copysign(x, R[2][1] - R[1][2])
+            y = math.copysign(y, R[0][2] - R[2][0])
+            z = math.copysign(z, R[1][0] - R[0][1])
+            return [theta * x, theta * y, theta * z]
+        s = 2.0 * math.sin(theta)
+        return [
+            theta * (R[2][1] - R[1][2]) / s,
+            theta * (R[0][2] - R[2][0]) / s,
+            theta * (R[1][0] - R[0][1]) / s,
+        ]
+
+    def _pose_error(
+        self,
+        target_pos: List[float], target_R: List[List[float]],
+        base_pos: List[float], base_R: List[List[float]],
+    ) -> List[float]:
+        dx = target_pos[0] - base_pos[0]
+        dy = target_pos[1] - base_pos[1]
+        dz = target_pos[2] - base_pos[2]
+        R_err = self._mat3_mul(target_R, self._mat3_transpose(base_R))
+        rot = self._so3_log(R_err)
+        w = self.rot_weight_mm
+        return [dx, dy, dz, w * rot[0], w * rot[1], w * rot[2]]
+
+    @staticmethod
+    def _invert_matrix(mat: List[List[float]]) -> List[List[float]]:
+        n = len(mat)
+        aug: List[List[float]] = []
+        for i in range(n):
+            row = [float(x) for x in mat[i]]
+            row += [1.0 if i == j else 0.0 for j in range(n)]
+            aug.append(row)
+        for col in range(n):
+            pivot = max(range(col, n), key=lambda r: abs(aug[r][col]))
+            if abs(aug[pivot][col]) < 1e-9:
+                raise ValueError("Jacobian is singular or ill-conditioned")
+            if pivot != col:
+                aug[col], aug[pivot] = aug[pivot], aug[col]
+            piv = aug[col][col]
+            for j in range(2 * n):
+                aug[col][j] /= piv
+            for r in range(n):
+                if r == col:
+                    continue
+                factor = aug[r][col]
+                if abs(factor) < 1e-12:
+                    continue
+                for j in range(2 * n):
+                    aug[r][j] -= factor * aug[col][j]
+        return [row[n:] for row in aug]
+
+    @staticmethod
+    def _mat_vec_mul(mat: List[List[float]], vec: List[float]) -> List[float]:
+        return [sum(row[i] * vec[i] for i in range(len(vec))) for row in mat]
+
+    # ── Jacobian + damped pseudo-inverse + iterative DLS solver ──────
+
+    def _compute_jacobian(
+        self, joints: List[float]
+    ) -> Tuple[List[List[float]], List[float], List[List[float]]]:
+        base_pos, base_R = self._task_from_joints_ssot(joints)
+        delta = 0.1
+        dof = len(joints)
+        J = [[0.0] * dof for _ in range(6)]
+        for j in range(dof):
+            j2 = list(joints)
+            j2[j] += delta
+            p2, R2 = self._task_from_joints_ssot(j2)
+            dp = [p2[0] - base_pos[0], p2[1] - base_pos[1], p2[2] - base_pos[2]]
+            rot = self._so3_log(self._mat3_mul(R2, self._mat3_transpose(base_R)))
+            w = self.rot_weight_mm
+            d = [dp[0], dp[1], dp[2], w * rot[0], w * rot[1], w * rot[2]]
+            for i in range(6):
+                J[i][j] = d[i] / delta
+        return J, base_pos, base_R
+
+    def _damped_pinv(self, J: List[List[float]], lam: float) -> List[List[float]]:
+        JT = self._transpose(J)
+        JTJ = self._mat_mul_generic(JT, J)
+        JTJ = self._mat_add_diag(JTJ, lam * lam)
+        inv = self._invert_matrix(JTJ)
+        return self._mat_mul_generic(inv, JT)
+
+    def _solve_ik_iterative(
+        self,
+        target_pos: List[float], target_R: List[List[float]], q_init: List[float],
+        max_iters: int = 80, pos_tol: float = 0.05, rot_tol_deg: float = 0.5,
+    ) -> Tuple[List[float], bool, float, float]:
+        """DLS IK solver (machine angles, post-transform aware).
+
+        Returns (joints, converged, pos_err_mm, rot_err_deg).
+        """
+        joints = list(q_init)
+        dh_axes = self._dh_axes()
+        lims = self._limits()
+        rot_tol_rad = math.radians(rot_tol_deg)
+        max_step = 8.0
+
+        for i, ax in enumerate(dh_axes):
+            if ax in ("A", "B", "C") and i < len(joints):
+                if joints[i] > 170.0:
+                    joints[i] -= 360.0
+                elif joints[i] < -170.0:
+                    joints[i] += 360.0
+
+        def _n3(v: List[float]) -> float:
+            return math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+
+        pos_err = 999.0
+        rot_err = 999.0
+        for _ in range(max_iters):
+            J, base_pos, base_R = self._compute_jacobian(joints)
+            d_task = self._pose_error(target_pos, target_R, base_pos, base_R)
+            pos_err = _n3(d_task[:3])
+            if self.rot_weight_mm > 1e-9:
+                rot_err = _n3([
+                    d_task[3] / self.rot_weight_mm,
+                    d_task[4] / self.rot_weight_mm,
+                    d_task[5] / self.rot_weight_mm,
+                ])
+            else:
+                rot_err = _n3(d_task[3:])
+            if pos_err <= pos_tol and rot_err <= rot_tol_rad:
+                break
+            J_inv = self._damped_pinv(J, lam=0.1)
+            d_joint = self._mat_vec_mul(J_inv, d_task)
+            max_abs = max((abs(v) for v in d_joint), default=0.0)
+            scale = max_step / max_abs if (max_abs > max_step and max_abs > 1e-9) else 1.0
+            for i in range(len(joints)):
+                joints[i] += d_joint[i] * scale
+                ax = dh_axes[i] if i < len(dh_axes) else None
+                if ax is not None:
+                    lo, hi = lims.get(ax, (-360.0, 360.0))
+                    joints[i] = max(lo, min(hi, joints[i]))
+
+        converged = pos_err <= pos_tol and rot_err <= rot_tol_rad
+        return joints, converged, pos_err, math.degrees(rot_err)
+
+    # ── public single-target API ─────────────────────────────────────
+
+    def move_tcp_pose(
+        self,
+        x: float, y: float, z: float,
+        roll_deg: float, pitch_deg: float, yaw_deg: float,
+        feed: Optional[float] = None,
+        allow_out_of_limits: bool = False,
+        max_iters: Optional[int] = None,
+    ) -> bool:
+        """Solve TCP target via DLS and emit a single absolute G1 (v7.3 parity)."""
+        try:
+            joints = self._get_current_joint_list()
+            target_R = _rpy_to_R(roll_deg, pitch_deg, yaw_deg)
+            target_pos = [float(x), float(y), float(z)]
+            _mi = max_iters if max_iters is not None else 80
+            q, _conv, pos_err, rot_err_deg = self._solve_ik_iterative(
+                target_pos, target_R, joints,
+                max_iters=_mi, pos_tol=0.05, rot_tol_deg=0.5,
+            )
+            dh_axes = self._dh_axes()
+            jm = {ax: q[i] for i, ax in enumerate(dh_axes) if i < len(q)}
+
+            log_fn = getattr(self.app, "log", None)
+            if callable(log_fn) and (pos_err > 1.0 or rot_err_deg > 5.0):
+                log_fn(
+                    f"[IK warn] TCP Move: pos_err={pos_err:.2f}mm "
+                    f"rot_err={rot_err_deg:.1f}deg target=({x:.1f},{y:.1f},{z:.1f})"
+                )
+
+            if not self._check_limits(jm, self._limits()):
+                if not allow_out_of_limits:
+                    if callable(log_fn):
+                        log_fn("TCP Move blocked: joint limits exceeded.")
+                    return False
+                if callable(log_fn):
+                    log_fn("TCP Move warning: limits exceeded (override).")
+
+            F = float(feed) if feed is not None else float(self.feed.get())
+            g = "G90 G1 " + " ".join(f"{ax}{jm[ax]:.3f}" for ax in dh_axes) + f" F{F:.0f}"
+            try:
+                self.client.send_line(g)
+                if callable(log_fn):
+                    log_fn(f"TCP Move: {g}")
+            except Exception as exc:
+                if callable(log_fn):
+                    log_fn(f"TCP Move send failed: {exc}")
+                return False
+
+            # Update app's internal pose cache so the next IK call uses fresh state
+            ax_pos = getattr(self.app, "axis_positions", None)
+            mpos = getattr(self.app, "mpos", None)
+            for ax, v in jm.items():
+                if isinstance(ax_pos, dict):
+                    ax_pos[ax] = float(v)
+                if isinstance(mpos, dict):
+                    mpos[ax] = float(v)
+            self._last_tcp_joints = [jm[ax] for ax in dh_axes]
+            return True
+        except Exception as exc:
+            log_fn = getattr(self.app, "log", None)
+            if callable(log_fn):
+                log_fn(f"TCP Move error: {exc}")
+            return False
+
+    def preview_tcp_gcode(
+        self,
+        x: float, y: float, z: float,
+        roll_deg: float, pitch_deg: float, yaw_deg: float,
+        feed: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """DLS IK preview — returns the would-be G1 line without sending."""
+        try:
+            joints = self._get_current_joint_list()
+            target_R = _rpy_to_R(roll_deg, pitch_deg, yaw_deg)
+            target_pos = [float(x), float(y), float(z)]
+            q, _conv, _pe, _re = self._solve_ik_iterative(
+                target_pos, target_R, joints,
+                max_iters=80, pos_tol=0.05, rot_tol_deg=0.5,
+            )
+            dh_axes = self._dh_axes()
+            jm = {ax: q[i] for i, ax in enumerate(dh_axes) if i < len(q)}
+            lims = self._limits()
+            ok = self._check_limits(jm, lims)
+            F = float(feed) if feed is not None else float(self.feed.get())
+            g = "G90 G1 " + " ".join(f"{ax}{jm[ax]:.3f}" for ax in dh_axes) + f" F{F:.0f}"
+            return {"gcode": g, "limits": lims, "ok": ok, "joints": jm}
+        except Exception as exc:
+            log_fn = getattr(self.app, "log", None)
+            if callable(log_fn):
+                log_fn(f"TCP Preview error: {exc}")
+            return None
 
     def _save_dh_to_json(self) -> None:
         """Save DH parameters from UI to JSON model file."""
@@ -589,13 +987,47 @@ class TcpKinematicsPanel(ttk.Frame):
     #  UI BUILD
     # ==================================================================
 
+    def _poll_live_tcp(self) -> None:
+        """Update the live TCP label from FK every 200 ms."""
+        tcp_getter = getattr(self.app, "get_current_tcp_mm", None)
+        if callable(tcp_getter):
+            try:
+                tcp = tcp_getter()
+                self._live_tcp_var.set(
+                    f"Current TCP:  "
+                    f"X={tcp.get('X_mm', 0.0):8.2f}  "
+                    f"Y={tcp.get('Y_mm', 0.0):8.2f}  "
+                    f"Z={tcp.get('Z_mm', 0.0):8.2f}  "
+                    f"Roll={tcp.get('Roll_deg', 0.0):7.2f}  "
+                    f"Pitch={tcp.get('Pitch_deg', 0.0):7.2f}  "
+                    f"Yaw={tcp.get('Yaw_deg', 0.0):7.2f}"
+                )
+            except Exception:
+                pass
+        self.after(200, self._poll_live_tcp)
+
     def _build_ui(self) -> None:
         self.columnconfigure(0, weight=1)
-        self.rowconfigure(1, weight=1)
+        self.rowconfigure(2, weight=1)
+
+        # --- Live TCP display ---
+        self._live_tcp_var = tk.StringVar(value="Current TCP:  (no FK data yet)")
+        live_frame = ttk.Frame(self)
+        live_frame.grid(row=0, column=0, sticky="ew", padx=4, pady=(4, 0))
+        ttk.Label(
+            live_frame,
+            textvariable=self._live_tcp_var,
+            font=("Consolas", 9, "bold"),
+            foreground="#0055aa",
+        ).pack(side=tk.LEFT, padx=4)
+        ttk.Button(
+            live_frame, text="-> Maske", command=self.pose_to_mask_only,
+        ).pack(side=tk.LEFT, padx=8)
+        self.after(200, self._poll_live_tcp)
 
         # --- Top: 4-column layout ---
         top = ttk.Frame(self)
-        top.grid(row=0, column=0, sticky="nsew", padx=4, pady=4)
+        top.grid(row=1, column=0, sticky="nsew", padx=4, pady=4)
         for c in range(4):
             top.columnconfigure(c, weight=1)
 
@@ -608,7 +1040,7 @@ class TcpKinematicsPanel(ttk.Frame):
         # Column 4: DH Parameters
         self._build_dh_column(top)
 
-        # --- Buttons ---
+        # --- Buttons (inside top frame) ---
         btn_frame = ttk.Frame(top)
         btn_frame.grid(row=1, column=0, columnspan=4, pady=6)
         ttk.Button(btn_frame, text="Generate", command=self._run).pack(
@@ -638,7 +1070,7 @@ class TcpKinematicsPanel(ttk.Frame):
 
         # --- Preview ---
         preview = ttk.LabelFrame(self, text="G-code preview")
-        preview.grid(row=1, column=0, sticky="nsew", padx=4, pady=4)
+        preview.grid(row=2, column=0, sticky="nsew", padx=4, pady=4)
         preview.columnconfigure(0, weight=1)
         preview.rowconfigure(0, weight=1)
 
@@ -671,7 +1103,7 @@ class TcpKinematicsPanel(ttk.Frame):
 
         ttk.Button(
             col, text="Pose -> Maske", command=self.pose_to_mask_only,
-        ).grid(row=len(fields), column=0, columnspan=2, pady=6)
+        ).grid(row=len(fields), column=0, columnspan=2, pady=3)
 
     def _build_params_column(self, parent: ttk.Widget) -> None:
         col = ttk.LabelFrame(parent, text="Parameters")
@@ -819,6 +1251,22 @@ class KinematicsTab(ttk.Frame):
     def refresh_dh_table(self) -> None:
         if hasattr(self.world, "refresh_dh_table"):
             self.world.refresh_dh_table()
+
+    def update_geom(self, geom: Dict[str, float]) -> None:
+        if hasattr(self.world, "update_geom"):
+            self.world.update_geom(geom)
+
+    # ── DLS-based single-target API (v7.3 parity) ───────────────────
+
+    def move_tcp_pose(self, *args, **kwargs):
+        if hasattr(self.world, "move_tcp_pose"):
+            return self.world.move_tcp_pose(*args, **kwargs)
+        return False
+
+    def preview_tcp_gcode(self, *args, **kwargs):
+        if hasattr(self.world, "preview_tcp_gcode"):
+            return self.world.preview_tcp_gcode(*args, **kwargs)
+        return None
 
     def get_settings(self) -> Dict[str, Any]:
         return self.world.get_settings()

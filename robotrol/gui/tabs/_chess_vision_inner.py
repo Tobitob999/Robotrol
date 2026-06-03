@@ -14,7 +14,10 @@ class ChessVisionInner(ttk.Frame):
         super().__init__(master)
         self._camera_capture = camera_capture
         self._logger = logger
-        self._base_dir = os.path.abspath(os.path.dirname(__file__))
+        # repo root: robotrol/gui/tabs/_chess_vision_inner.py -> ../../../
+        self._base_dir = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "..")
+        )
         self._config = load_config(self._base_dir)
         self._status_var = tk.StringVar(value="Idle")
         self._fen_var = tk.StringVar(value="")
