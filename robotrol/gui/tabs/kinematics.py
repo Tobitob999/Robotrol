@@ -196,10 +196,15 @@ class TcpKinematicsPanel(ttk.Frame):
     # ==================================================================
 
     def _get_current_joint_list(self) -> List[float]:
-        """Current joint values in AXES order from the app."""
-        src = getattr(self.app, "_mpos", None) or getattr(self.app, "axis_positions", {}) or {}
+        """Return current machine positions in dh_rows order (profile-specific).
+
+        Must use _dh_axes() order, not the hardcoded AXES list.
+        For EB300: dh_rows = [A,X,Y,Z,B,C] but AXES = [A,X,Y,B,Z,C] — B/Z swapped!
+        Passing AXES-ordered joints to _task_from_joints_ssot corrupts FK for EB300.
+        """
+        src = getattr(self.app, "axis_positions", {}) or {}
         joints: List[float] = []
-        for ax in AXES:
+        for ax in self._dh_axes():
             try:
                 joints.append(float(src.get(ax, 0.0)))
             except (TypeError, ValueError):
