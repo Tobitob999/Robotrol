@@ -95,11 +95,11 @@ class TcpKinematicsPanel(ttk.Frame):
 
         # --- tkinter variables ---
         self.D_ret = tk.DoubleVar(value=20.0)
-        self.D_work = tk.DoubleVar(value=30.0)
+        self.D_work = tk.DoubleVar(value=0.0)   # 0 = no WORK waypoint
         self.feed = tk.DoubleVar(value=3000.0)
         self.pitch_override = tk.DoubleVar(value=0.0)
         self.roll_override = tk.DoubleVar(value=0.0)
-        self.anchor_mode = tk.StringVar(value="retreat")
+        self.anchor_mode = tk.StringVar(value="target")  # mask IS the target (v7.3 default)
         self.invert_u = tk.BooleanVar(value=False)
 
         # Gripper
@@ -335,18 +335,14 @@ class TcpKinematicsPanel(ttk.Frame):
     # ==================================================================
 
     def _run(self) -> None:
-        """Generate G-code preview: RET -> TAR [-> WORK -> TAR] -> RET.
+        """Generate G-code preview.
 
-        anchor_mode controls what the mask inputs represent:
-          "target"  : mask = work target; retreat = target - u*D_ret
-          "retreat" : mask = retreat point; target = retreat + u*D_ret
-          "zero"    : same as "target"
-        D_work > 0 adds an extra WORK waypoint past the target.
+        Mask is always the TARGET position (v7.3 semantics).
+        Sequence:
+          anchor="target"|"zero" : RET = target - u*D_ret
+          anchor="retreat"       : RET = mask, TAR = mask + u*D_ret
+          D_work > 0             : inserts WORK = target + u*D_work between TAR waypoints
         """
-        if self.ik is None:
-            messagebox.showwarning("IK", "IK solver not available.")
-            return
-
         try:
             x = float(self.tcp_x.get())
             y = float(self.tcp_y.get())
@@ -360,44 +356,35 @@ class TcpKinematicsPanel(ttk.Frame):
         d_ret = self.D_ret.get()
         d_work = self.D_work.get()
         feed = self.feed.get()
-
-        # Compute tool axis direction
         yaw = float(self.tcp_yaw.get()) if self.tcp_yaw.get() else 0.0
+
+        # Tool axis direction (z-column of rotation matrix)
         R = _rpy_to_R(roll, pitch, yaw)
         u = [R[0][2], R[1][2], R[2][2]]
         norm = math.sqrt(sum(c * c for c in u))
-        if norm > 1e-9:
-            u = [c / norm for c in u]
-        else:
-            u = [0.0, 0.0, 1.0]
-
+        u = [c / norm for c in u] if norm > 1e-9 else [0.0, 0.0, 1.0]
         if self.invert_u.get():
             u = [-c for c in u]
 
-        # Resolve anchor_mode: determine target and retreat from mask
+        # Target and retreat from anchor_mode
         anchor = self.anchor_mode.get()
         if anchor == "retreat":
-            # mask = retreat; target is D_ret past the retreat point
             retreat = [x, y, z]
             target = [x + u[0] * d_ret, y + u[1] * d_ret, z + u[2] * d_ret]
         else:
-            # "target" or "zero": mask = target
+            # "target" or "zero": mask IS the target (v7.3 default)
             target = [x, y, z]
             retreat = [x - u[0] * d_ret, y - u[1] * d_ret, z - u[2] * d_ret]
 
-        # Work point: D_work past the target along tool axis
-        work = [target[0] + u[0] * d_work,
-                target[1] + u[1] * d_work,
-                target[2] + u[2] * d_work]
-
-        # Build waypoint list
+        # Build waypoint list — base is always RET → TAR → RET (v7.3)
         if d_work > 1e-6:
+            work = [target[i] + u[i] * d_work for i in range(3)]
             waypoints = [
-                ("RET", retreat),
-                ("TAR", target),
+                ("RET",  retreat),
+                ("TAR",  target),
                 ("WORK", work),
-                ("TAR", target),
-                ("RET", retreat),
+                ("TAR",  target),
+                ("RET",  retreat),
             ]
         else:
             waypoints = [
@@ -406,37 +393,43 @@ class TcpKinematicsPanel(ttk.Frame):
                 ("RET", retreat),
             ]
 
-        # IK solve for each waypoint using DLS solver (profile-agnostic)
+        # DLS IK — profile-agnostic, post-transform aware.
+        # rot_weight_mm is set to 0 (position-only) so that sequence generation
+        # matches the v7.3 convention: only position is constrained, orientation
+        # follows naturally.  Full 6D is used in move_tcp_pose() (gamepad/fixed-tcp).
         lims = self._limits()
         lines: List[str] = []
         bad_mask: List[bool] = []
         dh_axes = self._dh_axes()
         target_R = _rpy_to_R(roll, pitch, yaw)
-        # Warm-start from current machine position; chain across waypoints
-        q_init = self._get_current_joint_list()
+        q_init = self._get_current_joint_list()  # warm-start from current pose
 
-        for label, pos in waypoints:
-            try:
-                q, converged, pos_err, rot_err_deg = self._solve_ik_iterative(
-                    [pos[0], pos[1], pos[2]], target_R, q_init,
-                    max_iters=120, pos_tol=0.1, rot_tol_deg=1.0,
-                )
-                result = {ax: q[i] for i, ax in enumerate(dh_axes) if i < len(q)}
-                q_init = list(q)  # chain: next waypoint warm-starts from this result
-                ok = self._check_limits(result, lims)
-                conv_tag = "" if converged else f"  [warn: pos_err={pos_err:.1f}mm]"
-                gcode = "G90 G1 " + " ".join(
-                    f"{ax}{result[ax]:.3f}" for ax in dh_axes
-                    if ax in result
-                ) + f" F{feed:.0f}"
-                lines.append(f"; {label}{conv_tag}")
-                lines.append(gcode)
-                bad_mask.append(False)
-                bad_mask.append(not ok)
-            except Exception as exc:
-                lines.append(f"; {label} -- IK FAILED: {exc}")
-                bad_mask.append(True)
-                bad_mask.append(True)
+        saved_rot_weight = self.rot_weight_mm
+        self.rot_weight_mm = 0.0  # position-only for sequence generation
+        try:
+            for label, pos in waypoints:
+                try:
+                    q, converged, pos_err, _re = self._solve_ik_iterative(
+                        [pos[0], pos[1], pos[2]], target_R, q_init,
+                        max_iters=120, pos_tol=0.1, rot_tol_deg=180.0,
+                    )
+                    result = {ax: q[i] for i, ax in enumerate(dh_axes) if i < len(q)}
+                    q_init = list(q)  # chain warm-start across waypoints
+                    ok = self._check_limits(result, lims)
+                    conv_tag = "" if converged else f"  [warn: err={pos_err:.1f}mm]"
+                    gcode = "G90 G1 " + " ".join(
+                        f"{ax}{result[ax]:.3f}" for ax in dh_axes if ax in result
+                    ) + f" F{feed:.0f}"
+                    lines.append(f"; {label}{conv_tag}")
+                    lines.append(gcode)
+                    bad_mask.append(False)
+                    bad_mask.append(not ok)
+                except Exception as exc:
+                    lines.append(f"; {label} -- IK FAILED: {exc}")
+                    bad_mask.append(True)
+                    bad_mask.append(True)
+        finally:
+            self.rot_weight_mm = saved_rot_weight
 
         # Gripper commands inserted after the first TAR gcode
         if self.use_gripper.get():
