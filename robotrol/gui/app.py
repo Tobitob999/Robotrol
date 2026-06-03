@@ -759,6 +759,13 @@ class RobotrolApp:
             except Exception as exc:
                 logger.debug("speed_panel.update_endstop_pins failed: %s", exc)
 
+        manual_tab = self._tabs.get("Manual") if hasattr(self, "_tabs") else None
+        if manual_tab is not None and hasattr(manual_tab, "refresh_from_serial"):
+            try:
+                manual_tab.refresh_from_serial()
+            except Exception as exc:
+                logger.debug("manual_tab.refresh_from_serial failed: %s", exc)
+
     @staticmethod
     def _is_noise(line: str) -> bool:
         """Return True for lines that should not be logged."""

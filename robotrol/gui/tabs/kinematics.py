@@ -278,10 +278,17 @@ class TcpKinematicsPanel(ttk.Frame):
         self.pose_to_mask_only()
 
     def update_geom(self, geom: Dict[str, float]) -> None:
-        """Reinitialize IK and refresh DH table after profile change."""
+        """Reinitialize IK, mirror_x and refresh DH table after profile change."""
         if not geom:
             return
         self.geom = dict(geom)
+        # Sync mirror_x so _task_from_joints fallback stays consistent with ssot
+        dh = getattr(self.app, "dh", None)
+        if dh is not None:
+            try:
+                self._mirror_x = bool(dh.post_transform.get("mirror_x", False))
+            except Exception:
+                pass
         try:
             from robotrol.kinematics.ik import IK6
             self.ik = IK6(self.geom)

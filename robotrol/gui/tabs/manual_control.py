@@ -230,6 +230,24 @@ class ManualControlTab(ttk.Frame):
             if ax in self.axis_labels:
                 self.axis_labels[ax].configure(text=f"{pos:.3f}")
 
+    def refresh_from_serial(self) -> None:
+        """Called from serial status poll (200 ms).
+
+        Updates labels always; sliders and entries only when the user is
+        not actively dragging (prevents the slider fighting user input).
+        """
+        for ax in AXES:
+            pos = self.app.axis_positions.get(ax, 0.0)
+            if ax in self.axis_labels:
+                self.axis_labels[ax].configure(text=f"{pos:.3f}")
+            if not self._user_editing.get(ax, False):
+                if ax in self.axis_vars:
+                    self.axis_vars[ax].set(pos)
+                if ax in self.axis_entries:
+                    ent = self.axis_entries[ax]
+                    ent.delete(0, tk.END)
+                    ent.insert(0, f"{pos:.3f}")
+
     # ──────────────────────────────────────────────────────────────────────
     #  Movement commands
     # ──────────────────────────────────────────────────────────────────────
@@ -305,6 +323,33 @@ class ManualControlTab(ttk.Frame):
         self.app.enqueue(gline)
         self.app.log(f"Pose -> Queue: {gline}")
 
+    def set_all_now(self) -> None:
+        """Send all axis entry values as one absolute move (v7.3 parity)."""
+        targets: Dict[str, float] = {}
+        for ax in AXES:
+            ent = self.axis_entries.get(ax)
+            if ent is None:
+                continue
+            raw = ent.get().strip().replace(",", ".")
+            try:
+                v = float(raw)
+            except (ValueError, TypeError):
+                v = 0.0
+            v = self.clamp_with_limits(ax, v)
+            targets[ax] = v
+        if not targets:
+            return
+        feed = self._current_feed()
+        absolute = bool(self.mode_absolute.get()) if hasattr(self, "mode_absolute") else True
+        parts = [f"{ax}{targets[ax]:.3f}" for ax in AXES if ax in targets]
+        gline = ("G1 " if absolute else "G1 ") + " ".join(parts) + f" F{feed:.0f}"
+        try:
+            self.app.send_now("G90" if absolute else "G91")
+            self.app.send_now(gline)
+            self.app.log(f"TX (Set All Now): {gline}")
+        except Exception as exc:
+            self.app.log(f"Send error Set All Now: {exc}")
+
     # ──────────────────────────────────────────────────────────────────────
     #  Zeroing (G92)
     # ──────────────────────────────────────────────────────────────────────
@@ -349,6 +394,22 @@ class ManualControlTab(ttk.Frame):
         gline = f"G90 G1 X0 Y0 Z0 A0 B0 C0 F{f:.0f}"
         self.app.enqueue(gline)
         self.app.log("To Home -> added to queue")
+
+    _POSE_FALLBACK: Dict[str, str] = {
+        "Pose 1": "G1 X45 Y90 Z45 A0 B0 C0 F6000",
+        "Pose 2": "G1 X45 Y90 Z-45 A0 B0 C0 F6000",
+    }
+
+    def _send_named_pose(self, key: str) -> None:
+        poses = getattr(self.app, "get_profile_section", lambda *_: {})(
+            "named_poses", {}
+        ) or {}
+        gcode = poses.get(key) or self._POSE_FALLBACK.get(key)
+        if gcode:
+            self.app.send_now("G90")
+            self.app.send_now(gcode)
+        else:
+            self.app.log(f"[Pose] '{key}' not defined in profile")
 
     # ──────────────────────────────────────────────────────────────────────
     #  Entry read + clamp
@@ -725,6 +786,14 @@ class ManualControlTab(ttk.Frame):
             s.bind("<ButtonPress-1>", _press)
             s.bind("<ButtonRelease-1>", _release)
 
+        # ── Footer: All Axes actions (Set All Now / To Queue) ────────────
+        allf = ttk.Frame(parent)
+        allf.pack(pady=6)
+        ttk.Button(allf, text="To Queue",
+                   command=self.add_current_pose_to_queue).pack(side=tk.LEFT, padx=2)
+        ttk.Button(allf, text="Set All Now",
+                   command=self.set_all_now).pack(side=tk.LEFT, padx=2)
+
     def _bind_tab_navigation(self, ent: ttk.Entry) -> None:
         """Bind Tab / Shift-Tab to cycle through axis entries."""
 
@@ -819,10 +888,8 @@ class ManualControlTab(ttk.Frame):
             ("Home->Q",       self.enqueue_home,                              "other"),
             ("Gripper Open",  lambda: self.app.send_now("M3 S0"),             "other"),
             ("Gripper Close", lambda: self.app.send_now("M3 S1000"),          "other"),
-            ("Pose 1",        lambda: self.app.send_now(
-                "G1 X45 Y90 Z45 A0 B0 C0 F6000"),                            "other"),
-            ("Pose 2",        lambda: self.app.send_now(
-                "G1 X45 Y90 Z-45 A0 B0 C0 F6000"),                           "other"),
+            ("Pose 1",        lambda: self._send_named_pose("Pose 1"),         "other"),
+            ("Pose 2",        lambda: self._send_named_pose("Pose 2"),         "other"),
         ]
 
         self._homing_global_buttons.clear()
