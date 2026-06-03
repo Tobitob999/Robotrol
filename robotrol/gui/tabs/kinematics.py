@@ -238,9 +238,9 @@ class TcpKinematicsPanel(ttk.Frame):
     def _check_limits(
         self, joints: Dict[str, float], lims: Dict[str, Tuple[float, float]]
     ) -> bool:
-        for ax in AXES:
+        for ax, val in joints.items():
             lo, hi = lims.get(ax, (-999.0, 999.0))
-            if not (lo <= joints.get(ax, 0.0) <= hi):
+            if not (lo <= val <= hi):
                 return False
         return True
 
@@ -406,27 +406,36 @@ class TcpKinematicsPanel(ttk.Frame):
                 ("RET", retreat),
             ]
 
-        # IK solve for each waypoint
+        # IK solve for each waypoint using DLS solver (profile-agnostic)
         lims = self._limits()
         lines: List[str] = []
         bad_mask: List[bool] = []
+        dh_axes = self._dh_axes()
+        target_R = _rpy_to_R(roll, pitch, yaw)
+        # Warm-start from current machine position; chain across waypoints
+        q_init = self._get_current_joint_list()
 
         for label, pos in waypoints:
             try:
-                result = self.ik.solve_xyz(
-                    pos[0], pos[1], pos[2],
-                    pitch_deg=pitch, roll_deg=roll,
+                q, converged, pos_err, rot_err_deg = self._solve_ik_iterative(
+                    [pos[0], pos[1], pos[2]], target_R, q_init,
+                    max_iters=120, pos_tol=0.1, rot_tol_deg=1.0,
                 )
+                result = {ax: q[i] for i, ax in enumerate(dh_axes) if i < len(q)}
+                q_init = list(q)  # chain: next waypoint warm-starts from this result
                 ok = self._check_limits(result, lims)
+                conv_tag = "" if converged else f"  [warn: pos_err={pos_err:.1f}mm]"
                 gcode = "G90 G1 " + " ".join(
-                    f"{ax}{result[ax]:.3f}" for ax in AXES
+                    f"{ax}{result[ax]:.3f}" for ax in dh_axes
+                    if ax in result
                 ) + f" F{feed:.0f}"
-                lines.append(f"; {label}")
+                lines.append(f"; {label}{conv_tag}")
                 lines.append(gcode)
                 bad_mask.append(False)
                 bad_mask.append(not ok)
-            except (ValueError, ZeroDivisionError) as exc:
+            except Exception as exc:
                 lines.append(f"; {label} -- IK FAILED: {exc}")
+                bad_mask.append(True)
                 bad_mask.append(True)
 
         # Gripper commands inserted after the first TAR gcode
