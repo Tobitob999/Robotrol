@@ -129,6 +129,9 @@ class FixedTcpTab(ttk.Frame):
         self.fixed_tcp_gamepad_mode = tk.BooleanVar(value=False)
         self.fixed_tcp_gp_xy_step = tk.DoubleVar(value=2.0)
         self.fixed_tcp_gp_z_step = tk.DoubleVar(value=1.0)
+        self.fixed_tcp_gp_period_ms = tk.IntVar(value=60)
+        self.fixed_tcp_gp_auto_feed = tk.BooleanVar(value=True)
+        self.fixed_tcp_gp_max_iters = tk.IntVar(value=15)
         self.fixed_tcp_max_dist = tk.DoubleVar(value=300.0)
         self.fixed_tcp_gp_invert_x = tk.BooleanVar(value=False)
         self.fixed_tcp_gp_invert_y = tk.BooleanVar(value=False)
@@ -184,6 +187,8 @@ class FixedTcpTab(ttk.Frame):
             "gp_invert_x": self.fixed_tcp_gp_invert_x.get(),
             "gp_invert_y": self.fixed_tcp_gp_invert_y.get(),
             "gp_invert_z": self.fixed_tcp_gp_invert_z.get(),
+            "gp_period_ms": self.fixed_tcp_gp_period_ms.get(),
+            "gp_max_iters": self.fixed_tcp_gp_max_iters.get(),
         }
 
     def apply_fixed_tcp_settings(self, data: Any) -> None:
@@ -218,6 +223,8 @@ class FixedTcpTab(ttk.Frame):
         _s(self.fixed_tcp_gp_invert_x, "gp_invert_x", bool)
         _s(self.fixed_tcp_gp_invert_y, "gp_invert_y", bool)
         _s(self.fixed_tcp_gp_invert_z, "gp_invert_z", bool)
+        _s(self.fixed_tcp_gp_period_ms, "gp_period_ms", int)
+        _s(self.fixed_tcp_gp_max_iters, "gp_max_iters", int)
 
     # ── Offset helpers ──────────────────────────────────────────────
 
@@ -321,7 +328,11 @@ class FixedTcpTab(ttk.Frame):
                 dist = math.sqrt(vx * vx + vy * vy + vz * vz)
                 if dist > 1e-6:
                     ux, uy, uz = vx / dist, vy / dist, vz / dist
-                    z_axis = (ux, uy, uz)
+                    # Convert world-frame pointing vector to DH frame for mirror_x robots
+                    # (IK FK returns DH-frame orientation; z_axis must be in the same frame)
+                    _dh2 = getattr(self.app, "dh", None)
+                    _mir2 = bool(_dh2 and getattr(_dh2, "post_transform", {}).get("mirror_x", False))
+                    z_axis = (-ux, uy, uz) if _mir2 else (ux, uy, uz)
                     ref_roll, ref_pitch, ref_yaw = self._get_fixed_rpy(tcp)
                     R_ref = _rpy_to_R(ref_roll, ref_pitch, ref_yaw)
                     x_ref = (R_ref[0][0], R_ref[1][0], R_ref[2][0])
@@ -487,9 +498,17 @@ class FixedTcpTab(ttk.Frame):
         y_axis = (R[0][1], R[1][1], R[2][1])
         z_axis = (R[0][2], R[1][2], R[2][2])
 
-        dxw = x_axis[0] * dxp + y_axis[0] * dyp + z_axis[0] * dzp
-        dyw = x_axis[1] * dxp + y_axis[1] * dyp + z_axis[1] * dzp
-        dzw = x_axis[2] * dxp + y_axis[2] * dyp + z_axis[2] * dzp
+        _dh = getattr(self.app, "dh", None)
+        _mirror = bool(_dh and getattr(_dh, "post_transform", {}).get("mirror_x", False))
+        if _mirror:
+            # R_world = M @ R_dh @ M, M=diag(-1,1,1): world-frame offset for mirror_x robots
+            dxw = x_axis[0] * dxp - y_axis[0] * dyp - z_axis[0] * dzp
+            dyw = -x_axis[1] * dxp + y_axis[1] * dyp + z_axis[1] * dzp
+            dzw = -x_axis[2] * dxp + y_axis[2] * dyp + z_axis[2] * dzp
+        else:
+            dxw = x_axis[0] * dxp + y_axis[0] * dyp + z_axis[0] * dzp
+            dyw = x_axis[1] * dxp + y_axis[1] * dyp + z_axis[1] * dzp
+            dzw = x_axis[2] * dxp + y_axis[2] * dyp + z_axis[2] * dzp
 
         try:
             px = float(tcp.get("X_mm", 0.0)) + dxw
@@ -611,11 +630,15 @@ class FixedTcpTab(ttk.Frame):
                 prev = getattr(self.app, "_vis_skip_kin", False)
                 self.app._vis_skip_kin = True
                 try:
+                    try:
+                        _max_iters = int(self.fixed_tcp_gp_max_iters.get())
+                    except (ValueError, TypeError):
+                        _max_iters = 15
                     self.app.kinematics_tabs.move_tcp_pose(
                         x, y, z, roll, pitch, yaw,
                         feed=int(feed),
                         allow_out_of_limits=False,
-                        max_iters=15,
+                        max_iters=_max_iters,
                     )
                 finally:
                     self.app._vis_skip_kin = prev
@@ -654,10 +677,12 @@ class FixedTcpTab(ttk.Frame):
             self.fixed_tcp_enabled.set(True)
             self.fixed_tcp_mode.set("tool")
             self.fixed_tcp_gamepad_mode.set(True)
+            self.fix_tcp_from_gamepad()  # capture current pose as origin, reset offsets
         elif mode == 2:
             self.fixed_tcp_enabled.set(True)
             self.fixed_tcp_mode.set("point")
             self.fixed_tcp_gamepad_mode.set(True)
+            self.fix_tcp_from_gamepad()  # capture current pose as origin, reset offsets
 
         self._log(f"[Gamepad] Mode \u2192 {label}")
 
@@ -865,6 +890,24 @@ class FixedTcpTab(ttk.Frame):
         )
         btn_gp_test.pack(side=tk.LEFT)
         widgets.append(btn_gp_test)
+
+        # Gamepad cadence + IK precision row (finetuning, v7.3 re-added)
+        gp_adv = ttk.Frame(row_opts)
+        gp_adv.grid(row=2, column=1, columnspan=2, sticky="w")
+        ttk.Label(gp_adv, text="Period:", foreground="gray").pack(side=tk.LEFT, padx=(0, 2))
+        ent_period = ttk.Entry(
+            gp_adv, textvariable=self.fixed_tcp_gp_period_ms,
+            width=5, justify="right",
+        )
+        ent_period.pack(side=tk.LEFT)
+        ttk.Label(gp_adv, text="ms  MaxIter:", foreground="gray").pack(
+            side=tk.LEFT, padx=(4, 2))
+        ent_maxiter = ttk.Entry(
+            gp_adv, textvariable=self.fixed_tcp_gp_max_iters,
+            width=5, justify="right",
+        )
+        ent_maxiter.pack(side=tk.LEFT)
+        widgets.extend([ent_period, ent_maxiter])
 
         # Invert gamepad axes
         row_gp_inv = ttk.Frame(fixed_wrap)

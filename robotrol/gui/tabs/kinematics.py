@@ -370,9 +370,13 @@ class TcpKinematicsPanel(ttk.Frame):
         feed = self.feed.get()
         yaw = float(self.tcp_yaw.get()) if self.tcp_yaw.get() else 0.0
 
-        # Tool axis direction (z-column of rotation matrix)
+        # Tool axis direction (z-column of rotation matrix) — world frame
         R = _rpy_to_R(roll, pitch, yaw)
-        u = [R[0][2], R[1][2], R[2][2]]
+        # For mirror_x robots R is DH-frame; world-frame z-col negates the x component
+        if self._mirror_x:
+            u = [-R[0][2], R[1][2], R[2][2]]
+        else:
+            u = [R[0][2], R[1][2], R[2][2]]
         norm = math.sqrt(sum(c * c for c in u))
         u = [c / norm for c in u] if norm > 1e-9 else [0.0, 0.0, 1.0]
         if self.invert_u.get():
@@ -406,9 +410,9 @@ class TcpKinematicsPanel(ttk.Frame):
             ]
 
         # DLS IK — profile-agnostic, post-transform aware.
-        # rot_weight_mm is set to 0 (position-only) so that sequence generation
-        # matches the v7.3 convention: only position is constrained, orientation
-        # follows naturally.  Full 6D is used in move_tcp_pose() (gamepad/fixed-tcp).
+        # Full 6D (rot_weight=100) so orientation is held constant across waypoints.
+        # Position-only (rot_weight=0) left B/C joints free to drift, causing
+        # arc-shaped Cartesian paths between joint-space G1 moves.
         lims = self._limits()
         lines: List[str] = []
         bad_mask: List[bool] = []
@@ -417,7 +421,7 @@ class TcpKinematicsPanel(ttk.Frame):
         q_init = self._get_current_joint_list()  # warm-start from current pose
 
         saved_rot_weight = self.rot_weight_mm
-        self.rot_weight_mm = 0.0  # position-only for sequence generation
+        self.rot_weight_mm = 100.0  # full 6D: keep orientation constant
         try:
             for label, pos in waypoints:
                 try:
@@ -503,6 +507,30 @@ class TcpKinematicsPanel(ttk.Frame):
             messagebox.showinfo("Execute", "No preview generated yet. Click 'Generate' first.")
             return
         for ln in lines:
+            stripped = ln.strip()
+            if stripped and not stripped.startswith(";"):
+                try:
+                    self.client.send_line(stripped)
+                except (AttributeError, OSError) as exc:
+                    logger.error("Send failed: %s", exc)
+                    break
+
+    def _execute_from_tar(self) -> None:
+        """Send sequence starting from first TAR waypoint, skipping initial RET approach.
+
+        Used when the robot is already at the target (e.g. gamepad solve_and_execute).
+        The initial retreat (RET) waypoint is omitted so the robot does not first move
+        backward before performing the work at TAR.
+        """
+        lines = getattr(self, "_last_preview_lines", None)
+        if not lines:
+            return
+        start_idx = 0
+        for i, ln in enumerate(lines):
+            if ln.strip().startswith("; TAR"):
+                start_idx = i
+                break
+        for ln in lines[start_idx:]:
             stripped = ln.strip()
             if stripped and not stripped.startswith(";"):
                 try:
@@ -1251,8 +1279,9 @@ class KinematicsTab(ttk.Frame):
         self.set_tcp_as_reference()
         if hasattr(self.world, "_run"):
             self.world._run()
-        if hasattr(self.world, "_execute_direct"):
-            self.world._execute_direct()
+        # Start from TAR: robot is already at the target, no initial retreat needed
+        if hasattr(self.world, "_execute_from_tar"):
+            self.world._execute_from_tar()
 
     def pose_to_mask_and_generate(self) -> None:
         self.set_tcp_as_reference()

@@ -2,7 +2,7 @@
   "name": "EB15_red",
   "version": 1,
   "features": {
-    "has_endstops": false
+    "has_endstops": true
   },
   "endstops": {
     "version": 1,
@@ -183,7 +183,7 @@
           "step": 0.5,
           "alpha": 0.25,
           "deadzone": 0.35,
-          "speed_scale": 2.0,
+          "speed_scale": 1.0,
           "invert": 1
         },
         "Y": {
@@ -197,21 +197,21 @@
           "step": 0.5,
           "alpha": 0.25,
           "deadzone": 0.35,
-          "speed_scale": 4.0,
+          "speed_scale": 2.0,
           "invert": 1
         },
         "A": {
           "step": 0.5,
           "alpha": 0.25,
           "deadzone": 0.35,
-          "speed_scale": 5.0,
+          "speed_scale": 2.0,
           "invert": 1
         },
         "B": {
           "step": 1.0,
           "alpha": 0.1,
           "deadzone": 0.25,
-          "speed_scale": 5.0,
+          "speed_scale": 2.0,
           "invert": 1
         },
         "C": {
@@ -246,7 +246,13 @@
       "C"
     ],
     "post_transform": {
-      "mirror_x": true
+      "mirror_x": true,
+      "sim_theta_offset_deg": {
+        "A": -90.0,
+        "X": -90.0,
+        "Z": -90.0
+      },
+      "sim_theta_scale": {}
     },
     "joints": [
       {
@@ -266,7 +272,7 @@
         "a": 0.235,
         "alpha": 0.0,
         "d": 0.0,
-        "theta_offset": 1.5707963267948966,
+        "theta_offset": 0.0,
         "q_min": -3.14159265359,
         "q_max": 3.14159265359,
         "source_note": "Set per provided DH table: theta=+90deg, alpha=0, d=0, a=L2."
@@ -344,5 +350,9 @@
       "grip_pause_before_ms": 0,
       "grip_pause_after_ms": 0
     }
+  },
+  "named_poses": {
+    "Pose 1": "G1 X-25.120 Y131.654 Z-112.658 A6.352 B-104.625 C-0.041",
+    "Pose 2": "G1 X-29.870 Y103.916 Z8.291 A-4.523 B-86.285 C-10.922"
   }
 }
