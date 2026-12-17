@@ -14,7 +14,10 @@
   },
   "gripper": {
     "close_force": 1.0,
-    "mock_grasped": true
+    "mock_grasped": true,
+    "open_s": 0,
+    "close_s": 1000,
+    "pause_ms": 500
   },
   "robot_mode": "mock"
 }

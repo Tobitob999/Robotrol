@@ -12,9 +12,13 @@ import json
 import logging
 import math
 import os
+import threading
+import time
 import tkinter as tk
 from tkinter import ttk, messagebox
 from typing import Any, Dict, List, Optional, Tuple
+
+from robotrol.gui.speed import link_feed_to_slider, speed_ratio
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +105,7 @@ class TcpKinematicsPanel(ttk.Frame):
         self.roll_override = tk.DoubleVar(value=0.0)
         self.anchor_mode = tk.StringVar(value="target")  # mask IS the target (v7.3 default)
         self.invert_u = tk.BooleanVar(value=False)
+        self.lin_seg_mm = tk.DoubleVar(value=2.0)  # Linear move segment length
 
         # Gripper
         self.use_gripper = tk.BooleanVar(value=False)
@@ -119,6 +124,7 @@ class TcpKinematicsPanel(ttk.Frame):
         self.dh_vars: List[Tuple[tk.StringVar, tk.StringVar, tk.StringVar, tk.StringVar]] = []
 
         self._build_ui()
+        link_feed_to_slider(app, self.feed)
 
     # ==================================================================
     #  DH model interaction
@@ -239,6 +245,34 @@ class TcpKinematicsPanel(ttk.Frame):
             if ax not in lims:
                 lims[ax] = exec_limits.get(ax, (-180.0, 180.0))
         return lims
+
+    def _limits_from(
+        self, q_start: List[float], lims: Optional[Dict[str, Tuple[float, float]]] = None,
+    ) -> Dict[str, Tuple[float, float]]:
+        """Limits for a move starting at q_start.
+
+        An axis that stands outside its limits (e.g. right after homing) may
+        move back towards the allowed range, but not further out.
+        """
+        out = dict(lims if lims is not None else self._limits())
+        for ax, v in zip(self._dh_axes(), q_start):
+            lo, hi = out.get(ax, (-360.0, 360.0))
+            out[ax] = (min(lo, v), max(hi, v))
+        return out
+
+    def _limit_reached(
+        self, joints: Dict[str, float], lims: Dict[str, Tuple[float, float]],
+        pos_err: float, rot_err_deg: float,
+    ) -> List[str]:
+        """Axes whose limit keeps the solver from reaching the target ([] = fine)."""
+        if pos_err <= 1.0 and rot_err_deg <= 5.0:
+            return []
+        out = []
+        for ax, v in joints.items():
+            lo, hi = lims.get(ax, (-360.0, 360.0))
+            if v <= lo + 1e-6 or v >= hi - 1e-6:
+                out.append(ax)
+        return out
 
     def _check_limits(
         self, joints: Dict[str, float], lims: Dict[str, Tuple[float, float]]
@@ -413,41 +447,65 @@ class TcpKinematicsPanel(ttk.Frame):
         # Full 6D (rot_weight=100) so orientation is held constant across waypoints.
         # Position-only (rot_weight=0) left B/C joints free to drift, causing
         # arc-shaped Cartesian paths between joint-space G1 moves.
-        lims = self._limits()
-        lines: List[str] = []
-        bad_mask: List[bool] = []
         dh_axes = self._dh_axes()
         target_R = _rpy_to_R(roll, pitch, yaw)
-        q_init = self._get_current_joint_list()  # warm-start from current pose
+        q_init = self._start_joints()  # warm-start from current / planned pose
 
+        # Blocks: first waypoint = PTP (single joint move from wherever the
+        # robot is), all following waypoints = LIN (Cartesian straight line).
+        blocks: List[Dict[str, Any]] = []
+        plan_ok = True
+        seg_kw = self._linear_kwargs()
         saved_rot_weight = self.rot_weight_mm
         self.rot_weight_mm = 100.0  # full 6D: keep orientation constant
         try:
-            for label, pos in waypoints:
-                try:
-                    q, converged, pos_err, _re = self._solve_ik_iterative(
-                        [pos[0], pos[1], pos[2]], target_R, q_init,
-                        max_iters=120, pos_tol=0.1, rot_tol_deg=180.0,
-                    )
+            for idx, (label, pos) in enumerate(waypoints):
+                if not plan_ok:
+                    blocks.append({"label": label, "comment": f"; {label} -- skipped", "lines": [], "bad": True})
+                    continue
+                if idx == 0:
+                    try:
+                        lims = self._limits_from(q_init)
+                        q, converged, pos_err, _re = self._solve_ik_iterative(
+                            [pos[0], pos[1], pos[2]], target_R, q_init,
+                            max_iters=120, pos_tol=0.1, rot_tol_deg=180.0,
+                        )
+                    except (ValueError, ZeroDivisionError) as exc:
+                        blocks.append({"label": label, "comment": f"; {label} -- IK FAILED: {exc}", "lines": [], "bad": True})
+                        plan_ok = False
+                        continue
                     result = {ax: q[i] for i, ax in enumerate(dh_axes) if i < len(q)}
-                    q_init = list(q)  # chain warm-start across waypoints
+                    q_init = list(q)
                     ok = self._check_limits(result, lims)
+                    stuck = self._limit_reached(result, lims, pos_err, 0.0)
+                    if stuck:
+                        ok = False
+                        self._klog(f"Generate: joint limit reached ({', '.join(stuck)}).")
                     conv_tag = "" if converged else f"  [warn: err={pos_err:.1f}mm]"
                     gcode = "G90 G1 " + " ".join(
                         f"{ax}{result[ax]:.3f}" for ax in dh_axes if ax in result
                     ) + f" F{feed:.0f}"
-                    lines.append(f"; {label}{conv_tag}")
-                    lines.append(gcode)
-                    bad_mask.append(False)
-                    bad_mask.append(not ok)
-                except Exception as exc:
-                    lines.append(f"; {label} -- IK FAILED: {exc}")
-                    bad_mask.append(True)
-                    bad_mask.append(True)
+                    blocks.append({"label": label, "comment": f"; {label} (PTP){conv_tag}", "lines": [gcode], "bad": not ok})
+                    if not ok:
+                        plan_ok = False
+                else:
+                    res = self._plan_linear_from(
+                        q_init, [pos[0], pos[1], pos[2]], target_R, float(feed), **seg_kw,
+                    )
+                    if res is None:
+                        blocks.append({"label": label, "comment": f"; {label} -- LIN FAILED (see log)", "lines": [], "bad": True})
+                        plan_ok = False
+                        continue
+                    seg_lines, q_init = res
+                    blocks.append({
+                        "label": label,
+                        "comment": f"; {label} (LIN, {len(seg_lines)} seg)",
+                        "lines": seg_lines, "bad": False,
+                    })
         finally:
             self.rot_weight_mm = saved_rot_weight
 
-        # Gripper commands inserted after the first TAR gcode
+        # Gripper commands after the first TAR block
         if self.use_gripper.get():
             pause_before = self.grip_pause_before_ms.get()
             pause_after = self.grip_pause_after_ms.get()
@@ -458,13 +516,27 @@ class TcpKinematicsPanel(ttk.Frame):
             grip_lines.append(f"M3 S{grip_val}")
             if pause_after > 0:
                 grip_lines.append(f"G4 P{pause_after / 1000.0:.3f}")
-            # Index 3 = after first TAR gcode ("; TAR" at 2, gcode at 3)
-            for gl in reversed(grip_lines):
-                lines.insert(3, gl)
-                bad_mask.insert(3, False)
+            for bi, blk in enumerate(blocks):
+                if blk["label"] == "TAR":
+                    blocks.insert(bi + 1, {"label": "GRIP", "comment": "; GRIP", "lines": grip_lines, "bad": False})
+                    break
+
+        lines: List[str] = []
+        bad_mask: List[bool] = []
+        for blk in blocks:
+            lines.append(blk["comment"])
+            bad_mask.append(bool(blk["bad"]))
+            for ln in blk["lines"]:
+                lines.append(ln)
+                bad_mask.append(bool(blk["bad"]))
 
         self._emit(lines, bad_mask)
         self._last_preview_lines = lines
+        self._last_preview_blocks = blocks
+        self._last_preview_ok = plan_ok
+        self._last_preview_q_end = list(q_init) if plan_ok else None
+        if not plan_ok:
+            self._klog("Generate: path planning failed — execution blocked (see preview/log).")
 
     def _emit(self, lines: List[str], bad_mask: List[bool]) -> None:
         """Write G-code preview into the text widget with limit highlighting."""
@@ -501,43 +573,39 @@ class TcpKinematicsPanel(ttk.Frame):
         self.txt.configure(state="disabled")
 
     def _execute_direct(self) -> None:
-        """Send the last generated preview directly to the controller."""
+        """Send the last generated preview to the controller (ACK flow control)."""
         lines = getattr(self, "_last_preview_lines", None)
         if not lines:
             messagebox.showinfo("Execute", "No preview generated yet. Click 'Generate' first.")
             return
-        for ln in lines:
-            stripped = ln.strip()
-            if stripped and not stripped.startswith(";"):
-                try:
-                    self.client.send_line(stripped)
-                except (AttributeError, OSError) as exc:
-                    logger.error("Send failed: %s", exc)
-                    break
+        if not getattr(self, "_last_preview_ok", True):
+            messagebox.showwarning("Execute", "Path planning failed — see preview/log. Nothing sent.")
+            return
+        self.stream_motion(lines, getattr(self, "_last_preview_q_end", None))
 
     def _execute_from_tar(self) -> None:
-        """Send sequence starting from first TAR waypoint, skipping initial RET approach.
+        """Send sequence starting after the first TAR block (robot is already at TAR).
 
         Used when the robot is already at the target (e.g. gamepad solve_and_execute).
-        The initial retreat (RET) waypoint is omitted so the robot does not first move
-        backward before performing the work at TAR.
+        The RET approach and the LIN move into TAR are skipped; gripper action and
+        all following blocks are sent.
         """
-        lines = getattr(self, "_last_preview_lines", None)
-        if not lines:
+        blocks = getattr(self, "_last_preview_blocks", None)
+        if not blocks:
             return
-        start_idx = 0
-        for i, ln in enumerate(lines):
-            if ln.strip().startswith("; TAR"):
-                start_idx = i
+        if not getattr(self, "_last_preview_ok", True):
+            self._klog("Execute from TAR: path planning failed — nothing sent.")
+            return
+        start = 0
+        for i, blk in enumerate(blocks):
+            if blk.get("label") == "TAR":
+                start = i + 1
                 break
-        for ln in lines[start_idx:]:
-            stripped = ln.strip()
-            if stripped and not stripped.startswith(";"):
-                try:
-                    self.client.send_line(stripped)
-                except (AttributeError, OSError) as exc:
-                    logger.error("Send failed: %s", exc)
-                    break
+        lines: List[str] = []
+        for blk in blocks[start:]:
+            lines.extend(blk.get("lines", []))
+        if lines:
+            self.stream_motion(lines, getattr(self, "_last_preview_q_end", None))
 
     def _send_preview_to_cli(self) -> None:
         """Log preview to the app's CLI/log area."""
@@ -553,6 +621,9 @@ class TcpKinematicsPanel(ttk.Frame):
         """Push preview G-code into the app's command queue (if available)."""
         lines = getattr(self, "_last_preview_lines", None)
         if not lines:
+            return
+        if not getattr(self, "_last_preview_ok", True):
+            self._klog("Send to Queue: path planning failed — nothing queued.")
             return
         queue_add = (
             getattr(self.app, "enqueue", None)
@@ -626,6 +697,10 @@ class TcpKinematicsPanel(ttk.Frame):
             th = model_joint + theta_off
             Ti = self._dh_transform(th, alpha, a, d)
             T = self._mat_mul(T, Ti)
+
+        tool = getattr(dh, "tool_matrix", None)  # flange -> TCP
+        if tool is not None:
+            T = self._mat_mul(T, tool)
 
         x, y, z = T[0][3], T[1][3], T[2][3]
         if bool(post.get("mirror_x")):
@@ -768,23 +843,21 @@ class TcpKinematicsPanel(ttk.Frame):
         self,
         target_pos: List[float], target_R: List[List[float]], q_init: List[float],
         max_iters: int = 80, pos_tol: float = 0.05, rot_tol_deg: float = 0.5,
+        lims: Optional[Dict[str, Tuple[float, float]]] = None,
     ) -> Tuple[List[float], bool, float, float]:
         """DLS IK solver (machine angles, post-transform aware).
+
+        lims: limits to use instead of the active ones.
 
         Returns (joints, converged, pos_err_mm, rot_err_deg).
         """
         joints = list(q_init)
         dh_axes = self._dh_axes()
-        lims = self._limits()
+        # Never shift or clamp the start angle: the motor would really turn that
+        # far, and next to +-180 the target would flip to the other side.
+        lims = self._limits_from(joints, lims)
         rot_tol_rad = math.radians(rot_tol_deg)
         max_step = 8.0
-
-        for i, ax in enumerate(dh_axes):
-            if ax in ("A", "B", "C") and i < len(joints):
-                if joints[i] > 170.0:
-                    joints[i] -= 360.0
-                elif joints[i] < -170.0:
-                    joints[i] += 360.0
 
         def _n3(v: List[float]) -> float:
             return math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
@@ -828,16 +901,34 @@ class TcpKinematicsPanel(ttk.Frame):
         feed: Optional[float] = None,
         allow_out_of_limits: bool = False,
         max_iters: Optional[int] = None,
+        linear: bool = False,
+        wait: Optional[bool] = None,
     ) -> bool:
-        """Solve TCP target via DLS and emit a single absolute G1 (v7.3 parity)."""
+        """Solve TCP target via DLS and move there.
+
+        linear=False: single absolute G1 (joint-space interpolation, v7.3 parity).
+        linear=True : Cartesian straight line (MoveL), segmented and streamed
+                      with ACK flow control; limits are always enforced.
+                      wait=None blocks in worker threads, runs async on the Tk thread.
+        """
+        if linear:
+            return self.move_tcp_linear(
+                x, y, z, roll_deg, pitch_deg, yaw_deg, feed=feed, run=True, wait=wait,
+            )
+        q_busy = self._motion_queue()
+        if q_busy is not None and getattr(q_busy, "streaming", False):
+            self._klog("TCP Move blocked: motion stream active.")
+            return False
         try:
             joints = self._get_current_joint_list()
             target_R = _rpy_to_R(roll_deg, pitch_deg, yaw_deg)
             target_pos = [float(x), float(y), float(z)]
             _mi = max_iters if max_iters is not None else 80
+            wide = {ax: (-180.0, 180.0) for ax in AXES} if allow_out_of_limits else None
+            lims = self._limits_from(joints)
             q, _conv, pos_err, rot_err_deg = self._solve_ik_iterative(
                 target_pos, target_R, joints,
-                max_iters=_mi, pos_tol=0.05, rot_tol_deg=0.5,
+                max_iters=_mi, pos_tol=0.05, rot_tol_deg=0.5, lims=wide,
             )
             dh_axes = self._dh_axes()
             jm = {ax: q[i] for i, ax in enumerate(dh_axes) if i < len(q)}
@@ -849,7 +940,12 @@ class TcpKinematicsPanel(ttk.Frame):
                     f"rot_err={rot_err_deg:.1f}deg target=({x:.1f},{y:.1f},{z:.1f})"
                 )
 
-            if not self._check_limits(jm, self._limits()):
+            stuck = self._limit_reached(jm, lims, pos_err, rot_err_deg)
+            if stuck and not allow_out_of_limits:
+                if callable(log_fn):
+                    log_fn(f"TCP Move blocked: joint limit reached ({', '.join(stuck)}).")
+                return False
+            if not self._check_limits(jm, lims):
                 if not allow_out_of_limits:
                     if callable(log_fn):
                         log_fn("TCP Move blocked: joint limits exceeded.")
@@ -884,6 +980,247 @@ class TcpKinematicsPanel(ttk.Frame):
                 log_fn(f"TCP Move error: {exc}")
             return False
 
+    # ── Gamepad stepping (Fixed TCP) ─────────────────────────────────
+
+    STEP_MAX_LEAD_S = 0.6       # motion allowed to be outstanding on the controller
+    STEP_LEAD_SPEED = 60.0      # deg/s, conservative joint speed for the lead estimate
+    STEP_MAX_JUMP_DEG = 10.0    # largest joint change per step (as in MoveL)
+    STEP_CHAIN_S = 1.0          # a step this recent is continued from its target
+    STEP_MAX_PENDING = 3        # unacknowledged lines: the planner buffer is full
+    STEP_FEED_MARGIN = 1.3      # lets the robot catch up with the commanded path
+
+    def _is_connected(self) -> bool:
+        return getattr(getattr(self.app, "serial", None), "ser", None) is not None
+
+    def _pending_lines(self) -> int:
+        """Unacknowledged lines.  A lost reply must not block the gamepad for good."""
+        serial = getattr(self.app, "serial", None)
+        n = int(getattr(serial, "pending_lines", 0) or 0)
+        now = time.monotonic()
+        idle = str(getattr(self.app, "machine_state", "") or "").lower().startswith("idle")
+        if n != getattr(self, "_pending_seen", -1) or not idle:
+            self._pending_seen, self._pending_t = n, now
+        elif n and now - self._pending_t > 1.0:
+            serial.pending_lines = 0
+            return 0
+        return n
+
+    def _step_log(self, msg: str) -> None:
+        """Log without flooding: gamepad steps repeat many times per second."""
+        now = time.monotonic()
+        if now - getattr(self, "_step_log_t", -10.0) >= 1.0:
+            self._step_log_t = now
+            self._klog(msg)
+
+    def step_is_chained(self) -> bool:
+        """True while the last step is recent: the next one continues from its target."""
+        return (getattr(self, "_step_joints", None) is not None
+                and time.monotonic() - getattr(self, "_step_time", -10.0) < self.STEP_CHAIN_S)
+
+    def step_start_joints(self) -> Optional[List[float]]:
+        """Joints the next gamepad step starts from, None = skip this step.
+
+        Continues from the last commanded target, not from the live position,
+        which lags behind and would make consecutive targets jump back and forth.
+        None while the controller still has too much motion outstanding.
+        """
+        if self.is_motion_busy():
+            return None
+        live = self._get_current_joint_list()
+        if not self._is_connected():
+            return live
+        if self._pending_lines() > self.STEP_MAX_PENDING:
+            return None
+        last = getattr(self, "_step_joints", None)
+        recent = time.monotonic() - getattr(self, "_step_time", -10.0) < self.STEP_CHAIN_S
+        if last is None or not recent or len(last) != len(live):
+            state = str(getattr(self.app, "machine_state", "") or "").lower()
+            if state.startswith(("run", "jog", "home", "homing", "hold", "alarm")):
+                return None  # still moving: let it finish first
+            return live
+        speed = self.STEP_LEAD_SPEED
+        step_feed = getattr(self, "_step_feed", 0.0) / 60.0
+        if step_feed > 0.0:
+            speed = min(speed, step_feed)
+        lead = max((abs(a - b) for a, b in zip(last, live)), default=0.0)
+        if lead / speed > self.STEP_MAX_LEAD_S:
+            return None
+        return list(last)
+
+    def send_step_joints(self, q: List[float], feed: float) -> bool:
+        """Send one absolute joint step and remember it as the commanded pose."""
+        dh_axes = self._dh_axes()
+        F = max(1.0, float(feed))
+        g = "G90 G1 " + " ".join(f"{ax}{q[i]:.3f}" for i, ax in enumerate(dh_axes)) + f" F{F:.0f}"
+        try:
+            self.client.send_line(g)
+        except Exception as exc:
+            self._klog(f"TCP step send failed: {exc}")
+            return False
+        self._step_joints = list(q)
+        self._step_time = time.monotonic()
+        self._step_feed = F
+        self._last_tcp_joints = list(q)
+        if not self._is_connected():  # no status reports: keep the display in sync
+            for cache in (getattr(self.app, "axis_positions", None), getattr(self.app, "mpos", None)):
+                if isinstance(cache, dict):
+                    cache.update({ax: float(q[i]) for i, ax in enumerate(dh_axes)})
+        return True
+
+    def step_tcp_pose(
+        self,
+        x: float, y: float, z: float,
+        roll_deg: float, pitch_deg: float, yaw_deg: float,
+        feed: float,
+        max_iters: int = 15,
+        duration: Optional[float] = None,
+    ) -> bool:
+        """One small gamepad TCP step.  False = nothing was sent.
+
+        duration: time in s this step should take (sets the feed instead of
+        ``feed``, which is a joint speed and says nothing about the TCP).
+        """
+        from robotrol.kinematics.linear import rot_angle_deg
+
+        start = self.step_start_joints()
+        if start is None:
+            return False
+        target_p, target_R = [float(x), float(y), float(z)], _rpy_to_R(roll_deg, pitch_deg, yaw_deg)
+        p0, R0 = self._task_from_joints_ssot(start)
+        if math.dist(p0, target_p) > 30.0 or rot_angle_deg(R0, target_R) > 15.0:
+            self._step_log(
+                "TCP step blocked: robot is no longer at the fixed pose. "
+                "Press 'Fix from current TCP' (LT) first."
+            )
+            return False
+        return self._step_to(start, target_p, target_R, feed, max_iters, duration) is not None
+
+    def _step_to(
+        self,
+        start: List[float], target_p: List[float], target_R: List[List[float]],
+        feed: float, max_iters: int = 15, duration: Optional[float] = None,
+    ) -> Optional[List[float]]:
+        """Solve and send one small step from start.  Returns the joints, None = blocked."""
+        q, _conv, pos_err, rot_err = self._solve_ik_iterative(
+            target_p, target_R, start, max_iters=max_iters, pos_tol=0.01, rot_tol_deg=0.05,
+        )
+        if pos_err > 1.0 or rot_err > 5.0:
+            self._step_log(
+                f"TCP step blocked: target not reachable "
+                f"(pos_err={pos_err:.1f}mm rot_err={rot_err:.1f}deg, joint limit or singularity)."
+            )
+            return None
+        jumps = [abs(a - b) for a, b in zip(q, start)]
+        jump = max(jumps, default=0.0)
+        if jump > self.STEP_MAX_JUMP_DEG:
+            ax = self._dh_axes()[jumps.index(jump)]
+            self._step_log(
+                f"TCP step blocked: {ax} would jump {jump:.0f}deg (wrist singularity). "
+                f"Move another direction or bend the wrist first."
+            )
+            return None
+        if jump < 0.0005:
+            return list(start)  # below the resolution of the G-code: nothing to send yet
+        if duration:
+            feed = min(20000.0, math.dist(q, start) / duration * 60.0 * self.STEP_FEED_MARGIN)
+        return q if self.send_step_joints(q, feed) else None
+
+    def step_joint_c(self, delta_deg: float, feed: float) -> Optional[List[float]]:
+        """Turn only C by delta_deg.  Returns the new joints, None = not sent."""
+        start = self.step_start_joints()
+        axes = self._dh_axes()
+        if start is None or "C" not in axes:
+            return None
+        i = axes.index("C")
+        lo, hi = self._limits().get("C", (-180.0, 180.0))
+        q = list(start)
+        q[i] = max(min(lo, start[i]), min(max(hi, start[i]), start[i] + float(delta_deg)))
+        if abs(q[i] - start[i]) < 1e-6:
+            return None
+        return q if self.send_step_joints(q, feed) else None
+
+    # ── Continuous re-orientation about the TCP (hold button / stick) ──
+
+    TOOL_ROT_SPEED = 30.0       # deg/s at full deflection and the default speed slider
+    TOOL_ROT_MAX_SPEED = 120.0  # deg/s
+    TOOL_ROT_MAX_STEP = 3.0     # deg per step while the controller is catching up
+
+    def step_tool_orient(
+        self, delta_deg: Tuple[float, float, float], duration: Optional[float] = None,
+        feed: float = 3000.0, frame: str = "tool",
+    ) -> Optional[List[float]]:
+        """One small rotation about the TCP.  Returns the joints, None = not sent.
+
+        delta_deg = rotation vector (deg) about x, y, z: tool axes (x = tilt,
+        y = yaw, z = rotate about the tool axis) or, with frame="world", the
+        world axes.  The TCP position stays.  Position and orientation are taken
+        from the commanded target, not from the reached pose, so the small IK
+        error of each step cannot add up to a drift.
+        """
+        from robotrol.kinematics.linear import so3_exp
+
+        start = self.step_start_joints()
+        if start is None:
+            return None
+        p0, R0 = self._task_from_joints_ssot(start)
+        cmd = getattr(self, "_orient_cmd", None)
+        # Keep the target while the chain of these steps is unbroken; checking the
+        # reached pose instead would let the IK residual near a singularity add up.
+        if (cmd is None or not self.step_is_chained()
+                or getattr(self, "_step_joints", None) != cmd[0]):
+            cmd = (None, list(p0), R0)  # new motion, or something else moved meanwhile
+        w = [math.radians(float(v)) for v in delta_deg]
+        if frame == "world":
+            dh = getattr(self.app, "dh", None)
+            post = getattr(dh, "post_transform", None) or {}
+            if post.get("mirror_x"):        # R is in the DH frame: x of the world is mirrored
+                w = [w[0], -w[1], -w[2]]
+            target_R = self._mat3_mul(so3_exp(w), cmd[2])
+        else:
+            target_R = self._mat3_mul(cmd[2], so3_exp(w))
+        q = self._step_to(start, cmd[1], target_R, feed, duration=duration)
+        # Keyed to the commanded joints: a step below the G-code resolution is
+        # not sent, and the next one adds to it.
+        self._orient_cmd = (getattr(self, "_step_joints", None), cmd[1], target_R) if q is not None else None
+        return q
+
+    def step_tool_axis(
+        self, delta_deg: float, duration: Optional[float] = None, feed: float = 3000.0,
+    ) -> Optional[List[float]]:
+        """One small step about the tool's own z axis (see step_tool_orient)."""
+        return self.step_tool_orient((0.0, 0.0, delta_deg), duration=duration, feed=feed)
+
+    def jog_tool_orient(
+        self, dx: float, dy: float, dz: float, factor: float = 1.0, frame: str = "tool",
+    ) -> Optional[List[float]]:
+        """Called repeatedly while a button/stick is held: deflections -1..1 about
+        x (tilt), y (yaw), z (rotate) give direction and share of the speed.  The
+        step follows the time that really passed, so the speed does not depend on
+        how often this is called."""
+        k = self.TOOL_ROT_SPEED * speed_ratio(self.app) * float(factor)
+        rate = [k * float(v) for v in (dx, dy, dz)]
+        speed = math.sqrt(sum(v * v for v in rate))
+        if speed < 0.05:
+            return None
+        if speed > self.TOOL_ROT_MAX_SPEED:
+            rate = [v * self.TOOL_ROT_MAX_SPEED / speed for v in rate]
+            speed = self.TOOL_ROT_MAX_SPEED
+        now = time.monotonic()
+        if now - getattr(self, "_tool_jog_call", -10.0) > 0.15:   # released in between
+            self._tool_jog_step = now - 0.02
+        self._tool_jog_call = now
+        dt = min(now - self._tool_jog_step, 0.1, self.TOOL_ROT_MAX_STEP / speed)
+        if dt <= 0.0:
+            return None
+        q = self.step_tool_orient([v * dt for v in rate], duration=dt, frame=frame)
+        if q is not None:
+            self._tool_jog_step = now   # not sent: the next step makes up for it
+        return q
+
+    def jog_tool_axis(self, deflection: float, factor: float = 1.0) -> Optional[List[float]]:
+        """Rotate about the tool axis only (see jog_tool_orient)."""
+        return self.jog_tool_orient(0.0, 0.0, deflection, factor)
+
     def preview_tcp_gcode(
         self,
         x: float, y: float, z: float,
@@ -902,7 +1239,8 @@ class TcpKinematicsPanel(ttk.Frame):
             dh_axes = self._dh_axes()
             jm = {ax: q[i] for i, ax in enumerate(dh_axes) if i < len(q)}
             lims = self._limits()
-            ok = self._check_limits(jm, lims)
+            eff = self._limits_from(joints, lims)
+            ok = self._check_limits(jm, eff) and not self._limit_reached(jm, eff, _pe, _re)
             F = float(feed) if feed is not None else float(self.feed.get())
             g = "G90 G1 " + " ".join(f"{ax}{jm[ax]:.3f}" for ax in dh_axes) + f" F{F:.0f}"
             return {"gcode": g, "limits": lims, "ok": ok, "joints": jm}
@@ -911,6 +1249,285 @@ class TcpKinematicsPanel(ttk.Frame):
             if callable(log_fn):
                 log_fn(f"TCP Preview error: {exc}")
             return None
+
+    # ── Cartesian linear move (MoveL) ────────────────────────────────
+
+    def _klog(self, msg: str) -> None:
+        log_fn = getattr(self.app, "log", None)
+        if callable(log_fn):
+            log_fn(msg)
+        else:
+            logger.info(msg)
+
+    def _motion_queue(self) -> Any:
+        q = getattr(self.app, "queue", None)
+        return q if q is not None and hasattr(q, "stream") else None
+
+    def is_motion_busy(self) -> bool:
+        q = self._motion_queue()
+        return bool(q is not None and getattr(q, "busy", False))
+
+    def _start_joints(self) -> List[float]:
+        """Joint start for planning: planned end of the last stream while the
+        machine may still be executing it, otherwise the live position."""
+        planned = getattr(self, "_last_tcp_joints", None)
+        t_end = float(getattr(self, "_last_stream_end", 0.0) or 0.0)
+        state = str(getattr(self.app, "machine_state", "") or "").lower()
+        if planned is not None and (
+            self.is_motion_busy()
+            or (time.time() - t_end) < 1.0
+            or (state and "idle" not in state)
+        ):
+            return list(planned)
+        return self._get_current_joint_list()
+
+    def _plan_linear_from(
+        self,
+        q_start: List[float],
+        target_p: List[float],
+        target_R: List[List[float]],
+        tcp_feed: float,
+        seg_len_mm: float = 2.0,
+        seg_rot_deg: float = 1.0,
+        rot_feed_deg_min: Optional[float] = None,
+        max_joint_jump_deg: float = 10.0,
+    ) -> Optional[Tuple[List[str], List[float]]]:
+        """Plan one LIN move from joint state q_start. Returns (lines, q_end) or None."""
+        from robotrol.kinematics.linear import joint_feed, plan_linear, rot_angle_deg
+
+        if rot_feed_deg_min is None:
+            rot_feed_deg_min = 0.6 * tcp_feed  # 1800 deg/min at 3000 mm/min
+        q_prev = list(q_start)
+        try:
+            p_prev, R_prev = self._task_from_joints_ssot(q_prev)
+            poses = plan_linear(p_prev, R_prev, target_p, target_R, seg_len_mm, seg_rot_deg)
+        except (ValueError, TypeError) as exc:
+            self._klog(f"Linear move: planning failed: {exc}")
+            return None
+
+        dh_axes = self._dh_axes()
+        base_lims = self._limits()
+        lines: List[str] = []
+        n = len(poses)
+        for i, (p, R) in enumerate(poses, start=1):
+            lims = self._limits_from(q_prev, base_lims)
+            q, conv, pos_err, rot_err_deg = self._solve_ik_iterative(
+                p, R, q_prev, max_iters=80, pos_tol=0.05, rot_tol_deg=0.5,
+            )
+            if not conv and (pos_err > 0.5 or rot_err_deg > 1.0):
+                at = [ax for k, ax in enumerate(dh_axes) if k < len(q)
+                      and not lims[ax][0] + 1e-6 < q[k] < lims[ax][1] - 1e-6]
+                if at:
+                    self._klog(f"Linear move: joint limit reached ({', '.join(at)}).")
+                self._klog(
+                    f"Linear move aborted: IK failed at segment {i}/{n} "
+                    f"(pos_err={pos_err:.2f}mm rot_err={rot_err_deg:.1f}deg) "
+                    f"at ({p[0]:.1f},{p[1]:.1f},{p[2]:.1f}) — target unreachable?"
+                )
+                return None
+            jm = {ax: q[k] for k, ax in enumerate(dh_axes) if k < len(q)}
+            if not self._check_limits(jm, lims):
+                bad = [
+                    ax for ax, v in jm.items()
+                    if not (lims.get(ax, (-999.0, 999.0))[0] <= v <= lims.get(ax, (-999.0, 999.0))[1])
+                ]
+                self._klog(
+                    f"Linear move aborted: joint limits exceeded at segment {i}/{n} ({', '.join(bad)})."
+                )
+                return None
+            dq = [q[k] - q_prev[k] for k in range(len(q))]
+            jump = max((abs(v) for v in dq), default=0.0)
+            if jump > max_joint_jump_deg:
+                self._klog(
+                    f"Linear move aborted: joint jump {jump:.1f}deg at segment {i}/{n} "
+                    f"(singularity / configuration flip)."
+                )
+                return None
+            F = joint_feed(
+                dq, math.dist(p_prev, p), rot_angle_deg(R_prev, R),
+                tcp_feed, rot_feed_deg_min,
+            )
+            lines.append(
+                "G90 G1 " + " ".join(f"{ax}{jm[ax]:.3f}" for ax in dh_axes) + f" F{F:.0f}"
+            )
+            q_prev, p_prev, R_prev = q, p, R
+        return lines, q_prev
+
+    def plan_tcp_linear(
+        self,
+        x: float, y: float, z: float,
+        roll_deg: float, pitch_deg: float, yaw_deg: float,
+        feed: Optional[float] = None,
+        q_start: Optional[List[float]] = None,
+        **plan_kwargs: Any,
+    ) -> Optional[List[str]]:
+        """Plan a straight-line TCP move (from q_start or the current pose).
+
+        Every segment is IK-solved and validated (convergence, limits, joint
+        jumps) before anything is returned; None means: do not move.
+        Feed is TCP speed in mm/min (per-segment joint F is computed).
+        """
+        res = self.plan_tcp_path(
+            [(x, y, z, roll_deg, pitch_deg, yaw_deg)], feed=feed, q_start=q_start, **plan_kwargs,
+        )
+        return res[0] if res else None
+
+    def plan_tcp_path(
+        self,
+        waypoints: List[Tuple[float, float, float, float, float, float]],
+        feed: Optional[float] = None,
+        q_start: Optional[List[float]] = None,
+        **plan_kwargs: Any,
+    ) -> Optional[Tuple[List[str], List[float]]]:
+        """Plan consecutive LIN moves through (x, y, z, roll, pitch, yaw) waypoints.
+
+        Returns (lines, q_end) or None if any segment fails.
+        """
+        tcp_feed = float(feed) if feed is not None else float(self.feed.get())
+        q = list(q_start) if q_start is not None else self._start_joints()
+        lines: List[str] = []
+        for (x, y, z, r, p, yw) in waypoints:
+            res = self._plan_linear_from(
+                q, [float(x), float(y), float(z)], _rpy_to_R(r, p, yw), tcp_feed, **plan_kwargs,
+            )
+            if res is None:
+                return None
+            seg_lines, q = res
+            lines.extend(seg_lines)
+        return lines, q
+
+    def stream_motion(
+        self, lines: List[str], q_end: Optional[List[float]], wait: Optional[bool] = None,
+    ) -> bool:
+        """Send motion lines with ACK flow control via the G-code queue.
+
+        wait=None: block when called from a worker thread, run in background
+        when called from the Tk main thread (keeps the GUI responsive).
+        """
+        q = self._motion_queue()
+        if q is None:
+            self._klog("Motion: no G-code queue available.")
+            return False
+        if q.busy:
+            self._klog("Motion blocked: queue/stream busy.")
+            return False
+        if wait is None:
+            wait = threading.current_thread() is not threading.main_thread()
+
+        def _done(ok: bool) -> None:
+            self._last_stream_end = time.time()
+            self._step_joints = None  # the robot is elsewhere now: no chaining
+            if not ok:
+                self._last_tcp_joints = None  # end pose unknown -> use live position
+                self._klog("Motion stream did not complete.")
+
+        self._last_tcp_joints = list(q_end) if q_end is not None else None
+        self._last_stream_end = time.time()
+        if q_end is not None:
+            jm = {ax: q_end[i] for i, ax in enumerate(self._dh_axes()) if i < len(q_end)}
+            ax_pos = getattr(self.app, "axis_positions", None)
+            if isinstance(ax_pos, dict):
+                ax_pos.update({k: float(v) for k, v in jm.items()})
+        if wait:
+            ok = q.stream(lines)
+            _done(ok)
+            return ok
+        return bool(q.stream_async(lines, on_done=_done))
+
+    def move_tcp_linear(
+        self,
+        x: float, y: float, z: float,
+        roll_deg: float, pitch_deg: float, yaw_deg: float,
+        feed: Optional[float] = None,
+        run: bool = True,
+        wait: Optional[bool] = None,
+        **plan_kwargs: Any,
+    ) -> bool:
+        """Linear TCP move.  run=True: stream now (ACK flow control);
+        run=False: append the segments to the G-code queue."""
+        q = self._motion_queue()
+        if q is None:
+            self._klog("Linear move: no G-code queue available.")
+            return False
+        if q.busy:
+            self._klog("Linear move blocked: queue/stream busy.")
+            return False
+        res = self.plan_tcp_path(
+            [(x, y, z, roll_deg, pitch_deg, yaw_deg)], feed=feed, **plan_kwargs,
+        )
+        if res is None:
+            return False
+        lines, q_end = res
+        self._klog(f"Linear move planned: {len(lines)} segment(s).")
+        if not run:
+            q.enqueue_many(lines)
+            return True
+        return self.stream_motion(lines, q_end, wait=wait)
+
+    def rotate_tool_axis(
+        self, delta_deg: float, feed: Optional[float] = None, wait: Optional[bool] = None,
+    ) -> bool:
+        """Turn the tool about its own approach axis (TCP z) by delta_deg.
+
+        The TCP position and the direction of the tool axis stay fixed; only the
+        tool turns about it.  Solved via IK (not just joint C), because a tool
+        mounted at an angle (e.g. PAROL6 gripper) does not turn about the C axis.
+        Planned as a linear move, so the TCP stays in place during the rotation.
+        """
+        q = self._motion_queue()
+        if q is None:
+            self._klog("Tool rotate: no G-code queue available.")
+            return False
+        if q.busy:
+            self._klog("Tool rotate blocked: queue/stream busy.")
+            return False
+        q0 = self._start_joints()
+        p, R = self._task_from_joints_ssot(q0)
+        a = math.radians(float(delta_deg))
+        c, s = math.cos(a), math.sin(a)
+        Rz = [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+        target_R = self._mat3_mul(R, Rz)  # right-multiply = about the tool's own z
+        tcp_feed = float(feed) if feed is not None else float(self.feed.get())
+        res = self._plan_linear_from(q0, list(p), target_R, tcp_feed)
+        if res is None:
+            self._klog(f"Tool rotate {delta_deg:+.0f}deg not possible (see above).")
+            return False
+        lines, q_end = res
+        self._klog(f"Tool rotate {delta_deg:+.0f}deg about tool axis: {len(lines)} segment(s).")
+        return self.stream_motion(lines, q_end, wait=wait)
+
+    def _mask_target(self) -> Optional[Tuple[float, float, float, float, float, float]]:
+        """Read the target pose from the input mask (same semantics as Generate)."""
+        try:
+            x = float(self.tcp_x.get())
+            y = float(self.tcp_y.get())
+            z = float(self.tcp_z.get())
+            pitch = float(self.tcp_pitch.get()) + self.pitch_override.get()
+            roll = float(self.tcp_roll.get()) + self.roll_override.get()
+            yaw = float(self.tcp_yaw.get()) if self.tcp_yaw.get() else 0.0
+        except (ValueError, tk.TclError) as exc:
+            messagebox.showwarning("Input", f"Invalid pose value: {exc}")
+            return None
+        return x, y, z, roll, pitch, yaw
+
+    def _linear_kwargs(self) -> Dict[str, float]:
+        try:
+            seg = float(self.lin_seg_mm.get())
+        except (ValueError, tk.TclError, AttributeError):
+            seg = 2.0
+        return {"seg_len_mm": max(0.5, seg)}
+
+    def _linear_execute(self) -> None:
+        tgt = self._mask_target()
+        if tgt is None:
+            return
+        self.move_tcp_linear(*tgt, run=True, **self._linear_kwargs())
+
+    def _linear_to_queue(self) -> None:
+        tgt = self._mask_target()
+        if tgt is None:
+            return
+        self.move_tcp_linear(*tgt, run=False, **self._linear_kwargs())
 
     def _save_dh_to_json(self) -> None:
         """Save DH parameters from UI to JSON model file."""
@@ -1100,6 +1717,20 @@ class TcpKinematicsPanel(ttk.Frame):
         ttk.Button(btn_frame, text="Send to Queue", command=self._send_preview_to_queue).pack(
             side=tk.LEFT, padx=5,
         )
+        ttk.Separator(btn_frame, orient="vertical").pack(
+            side=tk.LEFT, fill="y", padx=8, pady=2,
+        )
+        ttk.Button(btn_frame, text="Linear Move", command=self._linear_execute).pack(
+            side=tk.LEFT, padx=5,
+        )
+        ttk.Button(btn_frame, text="Linear -> Queue", command=self._linear_to_queue).pack(
+            side=tk.LEFT, padx=5,
+        )
+        ttk.Label(btn_frame, text="Seg mm:").pack(side=tk.LEFT, padx=(5, 1))
+        ttk.Spinbox(
+            btn_frame, from_=0.5, to=20.0, increment=0.5, width=5,
+            textvariable=self.lin_seg_mm,
+        ).pack(side=tk.LEFT)
         ttk.Separator(btn_frame, orient="vertical").pack(
             side=tk.LEFT, fill="y", padx=8, pady=2,
         )
@@ -1304,6 +1935,61 @@ class KinematicsTab(ttk.Frame):
     def move_tcp_pose(self, *args, **kwargs):
         if hasattr(self.world, "move_tcp_pose"):
             return self.world.move_tcp_pose(*args, **kwargs)
+        return False
+
+    def step_tcp_pose(self, *args, **kwargs):
+        return self.world.step_tcp_pose(*args, **kwargs)
+
+    def step_start_joints(self):
+        return self.world.step_start_joints()
+
+    def step_is_chained(self) -> bool:
+        return self.world.step_is_chained()
+
+    def step_joint_c(self, *args, **kwargs):
+        return self.world.step_joint_c(*args, **kwargs)
+
+    def dh_axes(self) -> List[str]:
+        return self.world._dh_axes()
+
+    def tcp_of_joints(self, joints):
+        """(position mm, rotation matrix) of the TCP for joints in DH order."""
+        return self.world._task_from_joints_ssot(joints)
+
+    def move_tcp_linear(self, *args, **kwargs):
+        if hasattr(self.world, "move_tcp_linear"):
+            return self.world.move_tcp_linear(*args, **kwargs)
+        return False
+
+    def rotate_tool_axis(self, *args, **kwargs) -> bool:
+        if hasattr(self.world, "rotate_tool_axis"):
+            return self.world.rotate_tool_axis(*args, **kwargs)
+        return False
+
+    def jog_tool_axis(self, *args, **kwargs):
+        return self.world.jog_tool_axis(*args, **kwargs)
+
+    def jog_tool_orient(self, *args, **kwargs):
+        return self.world.jog_tool_orient(*args, **kwargs)
+
+    def plan_tcp_linear(self, *args, **kwargs):
+        if hasattr(self.world, "plan_tcp_linear"):
+            return self.world.plan_tcp_linear(*args, **kwargs)
+        return None
+
+    def plan_tcp_path(self, *args, **kwargs):
+        if hasattr(self.world, "plan_tcp_path"):
+            return self.world.plan_tcp_path(*args, **kwargs)
+        return None
+
+    def stream_motion(self, *args, **kwargs):
+        if hasattr(self.world, "stream_motion"):
+            return self.world.stream_motion(*args, **kwargs)
+        return False
+
+    def is_motion_busy(self) -> bool:
+        if hasattr(self.world, "is_motion_busy"):
+            return bool(self.world.is_motion_busy())
         return False
 
     def preview_tcp_gcode(self, *args, **kwargs):

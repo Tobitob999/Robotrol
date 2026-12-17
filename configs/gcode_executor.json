@@ -1,0 +1,28 @@
+{
+  "slots": [
+    {
+      "name": "R1",
+      "port": "COM11",
+      "backend": "fluidnc",
+      "robot_type": "v4.0.1:"
+    },
+    {
+      "name": "R2",
+      "port": "COM37",
+      "backend": "fluidnc",
+      "robot_type": "v4.0.3 (esp32-wifi) :"
+    },
+    {
+      "name": "R3",
+      "port": "COM27",
+      "backend": "fluidnc",
+      "robot_type": "v4.0.3 (esp32-wifi) :"
+    },
+    {
+      "name": "R4",
+      "port": "COM25",
+      "backend": "fluidnc",
+      "robot_type": ""
+    }
+  ]
+}

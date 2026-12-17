@@ -1,0 +1,83 @@
+{
+  "convention": "DH",
+  "units": {
+    "length": "m",
+    "angle": "rad"
+  },
+  "joint_order": [
+    "A",
+    "X",
+    "Y",
+    "B",
+    "Z",
+    "C"
+  ],
+  "joints": [
+    {
+      "name": "joint1_A",
+      "axis": "A",
+      "a": 0.0,
+      "alpha": -1.5707963267948966,
+      "d": 0.076,
+      "theta_offset": 0.0,
+      "q_min": -3.141592653589793,
+      "q_max": 3.141592653589793,
+      "source_note": "Updated via kinematics tab UI."
+    },
+    {
+      "name": "joint2_X",
+      "axis": "X",
+      "a": 0.235,
+      "alpha": 0.0,
+      "d": 0.0,
+      "theta_offset": 0.0,
+      "q_min": -3.141592653589793,
+      "q_max": 3.141592653589793,
+      "source_note": "Updated via kinematics tab UI."
+    },
+    {
+      "name": "joint3_Y",
+      "axis": "Y",
+      "a": 0.23,
+      "alpha": 0.0,
+      "d": 0.0,
+      "theta_offset": 0.0,
+      "q_min": -3.141592653589793,
+      "q_max": 3.141592653589793,
+      "source_note": "Updated via kinematics tab UI."
+    },
+    {
+      "name": "joint4_B",
+      "axis": "B",
+      "a": 0.0,
+      "alpha": -1.5707963267948966,
+      "d": 0.085,
+      "theta_offset": 0.0,
+      "q_min": -3.141592653589793,
+      "q_max": 3.141592653589793,
+      "source_note": "Updated via kinematics tab UI."
+    },
+    {
+      "name": "joint5_Z",
+      "axis": "Z",
+      "a": 0.0,
+      "alpha": 1.5707963267948966,
+      "d": 0.076,
+      "theta_offset": 0.0,
+      "q_min": -3.141592653589793,
+      "q_max": 3.141592653589793,
+      "source_note": "Updated via kinematics tab UI."
+    },
+    {
+      "name": "joint6_C",
+      "axis": "C",
+      "a": 0.0,
+      "alpha": 0.0,
+      "d": 0.043,
+      "theta_offset": 0.0,
+      "q_min": -3.141592653589793,
+      "q_max": 3.141592653589793,
+      "source_note": "Updated via kinematics tab UI."
+    }
+  ]
+}

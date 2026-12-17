@@ -21,6 +21,7 @@ from tkinter import ttk
 from typing import Dict, Tuple
 
 from robotrol.config.constants import AXES
+from robotrol.gui.speed import with_feed
 
 from .status_block import StatusBlock
 from .tcp_pose_panel import TcpPosePanel
@@ -239,7 +240,7 @@ class SpeedHomingPanel(ttk.LabelFrame):
         gcode = poses.get(key) or _POSE_FALLBACK.get(key)
         if gcode:
             self.app.send_now("G90")
-            self.app.send_now(gcode)
+            self.app.send_now(with_feed(gcode, max(500.0, self.current_feed_mm_min())))
         else:
             self.app.log(f"[Pose] '{key}' not defined in profile")
 
@@ -285,6 +286,12 @@ class SpeedHomingPanel(ttk.LabelFrame):
             fill = "#d32f2f" if triggered else "#388e3c"
             canvas.itemconfigure(oval, fill=fill)
             self.endstop_indicators[ax] = (canvas, oval, "trig" if triggered else "ok")
+
+    def clear_endstop_pins(self) -> None:
+        """Grey out all endstop circles: no live data from the controller."""
+        for ax, (canvas, oval, _state) in self.endstop_indicators.items():
+            canvas.itemconfigure(oval, fill="#999999")
+            self.endstop_indicators[ax] = (canvas, oval, "unknown")
 
     # ── homing button enable/disable ──────────────────────────────────────
 

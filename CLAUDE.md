@@ -42,7 +42,7 @@ A wrong value can cause physical damage to the robot.
 2. **Tests:** `pytest tests/ -v`
 3. **Syntax check:** `python -m py_compile <file>.py`
 4. **Backend MUST NOT import tkinter** — only gui/ modules may use tkinter
-5. **FK verification after kinematics changes:** EB300 TCP=(179,0,860), Moveo TCP=(0,0,920) at MPos=0
+5. **FK verification after kinematics changes:** EB300 TCP=(179,0,860), Moveo TCP=(0,0,920), PAROL6 TCP=(263.77,0,279) (gripper tip; flange (262.57,0,334)) at MPos=0
 6. **All UI text in English**
 7. **No bare `except:`** — always use specific exception types
 8. **Safety-critical code:** Preserve all limit checks, homing guards, and clamp functions
@@ -59,8 +59,13 @@ A wrong value can cause physical damage to the robot.
 | Profile | Endstops | Notes |
 |---------|----------|-------|
 | Moveo | Yes | Default profile, 6-DOF educational arm |
-| EB300 | No | Industrial arm, no homing allowed |
-| EB15_red | No | Small arm, no homing allowed |
+| EB300 | Yes | Industrial arm, homing enabled (v7.4+) |
+| EB15_red | Yes | Small arm, homing enabled |
+| EB15_blue | Yes | Small arm, homing enabled |
+| EB15_green | Yes | Small arm, homing enabled |
+| EB15_yellow | Yes | Small arm, homing enabled |
+| EB15_orange | Yes | Small arm, homing enabled |
+| PAROL6 | Yes | Source Robotics PAROL6, custom Robo board (EB15 board config) |
 
 ## Governance
 

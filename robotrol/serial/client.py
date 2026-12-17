@@ -68,6 +68,8 @@ class SerialClient:
         # Status
         self._warned_not_connected = False
         self.last_status = None
+        # Lines sent but not yet answered with ok/error (gamepad flow control)
+        self.pending_lines = 0
 
     # ----------------------------------------------------------------
     #  Select backend (FluidNC / GRBL / custom)
@@ -151,6 +153,8 @@ class SerialClient:
 
             time.sleep(0.1)
 
+            self.pending_lines = 0
+
             # Start RX thread
             self.rx_running = True
             self.rx_thread = threading.Thread(target=self._rx_loop, daemon=True)
@@ -200,13 +204,28 @@ class SerialClient:
 
         try:
             text = line.strip()
-            data = (text + "\n").encode("utf-8")
+            # Realtime commands are single bytes: a newline behind them would be
+            # answered with an extra "ok" and upset the ACK counting.
+            realtime = text in ("?", "!", "~")
+            data = (text if realtime else text + "\n").encode("utf-8")
             with self.lock:
                 self.ser.write(data)
+                if not realtime:
+                    self.pending_lines += 1
             if self.DEBUG_SERIAL and text != "(TM)":
                 print("TX>", text)
         except Exception as e:
             print(f"[Warn] Send error: {e}")
+
+    def send_realtime(self, data: bytes):
+        """Send realtime bytes (e.g. overrides): no line end, no reply."""
+        if not self.ser:
+            return
+        try:
+            with self.lock:
+                self.ser.write(data)
+        except Exception as e:
+            print(f"[Warn] send_realtime failed: {e}")
 
     def send_ctrl_x(self):
         """Send Ctrl+X (soft reset)."""
@@ -219,10 +238,18 @@ class SerialClient:
         try:
             with self.lock:
                 self.ser.write(b"\x18")
+                self.pending_lines = 0
             if self.DEBUG_SERIAL:
                 print("TX> <Ctrl+X>")
         except Exception as e:
             print(f"[Warn] send_ctrl_x failed: {e}")
+
+    def _count_reply(self, txt: str) -> None:
+        with self.lock:
+            if txt == "ok" or txt.startswith("error:"):
+                self.pending_lines = max(0, self.pending_lines - 1)
+            elif txt.startswith(("Grbl ", "ALARM")):
+                self.pending_lines = 0
 
     # ----------------------------------------------------------------
     #  RX worker thread
@@ -235,7 +262,9 @@ class SerialClient:
 
         while self.rx_running and self.ser:
             try:
-                data = self.ser.read(1024)
+                # read(1024) would block for the full timeout on every reply and
+                # delay each ACK by up to 50 ms: fetch what is there, or wait for 1 byte.
+                data = self.ser.read(max(1, self.ser.in_waiting))
                 if data:
                     buf += data
                     while b"\n" in buf:
@@ -252,13 +281,14 @@ class SerialClient:
                             ):
                                 print("RX<", txt)
 
+                        self._count_reply(txt)
                         for cb in list(self.listeners):
                             try:
                                 cb(txt)
                             except Exception as e:
                                 print("[Warn Listener]", e)
                 else:
-                    time.sleep(0.02)
+                    time.sleep(0.001)
 
             except Exception as e:
                 if self.DEBUG_SERIAL:

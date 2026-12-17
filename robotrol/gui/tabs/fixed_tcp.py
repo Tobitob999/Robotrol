@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import json
 import math
+import time
 import tkinter as tk
 from tkinter import ttk
 from typing import Any, Dict, Optional, Tuple
 
 from robotrol.config.constants import AXES
+from robotrol.gui.speed import link_feed_to_slider, speed_ratio
 
 
 # ── RPY / rotation helpers ──────────────────────────────────────────────────
@@ -129,13 +131,16 @@ class FixedTcpTab(ttk.Frame):
         self.fixed_tcp_gamepad_mode = tk.BooleanVar(value=False)
         self.fixed_tcp_gp_xy_step = tk.DoubleVar(value=2.0)
         self.fixed_tcp_gp_z_step = tk.DoubleVar(value=1.0)
-        self.fixed_tcp_gp_period_ms = tk.IntVar(value=60)
+        self.fixed_tcp_gp_period_ms = tk.IntVar(value=10)
         self.fixed_tcp_gp_auto_feed = tk.BooleanVar(value=True)
         self.fixed_tcp_gp_max_iters = tk.IntVar(value=15)
         self.fixed_tcp_max_dist = tk.DoubleVar(value=300.0)
-        self.fixed_tcp_gp_invert_x = tk.BooleanVar(value=False)
+        self.fixed_tcp_gp_invert_x = tk.BooleanVar(value=True)
         self.fixed_tcp_gp_invert_y = tk.BooleanVar(value=False)
-        self.fixed_tcp_gp_invert_z = tk.BooleanVar(value=False)
+        self.fixed_tcp_gp_invert_z = tk.BooleanVar(value=True)
+        # Orientation layer (hold LB): tilt/yaw about the tool or the world axes
+        self.fixed_tcp_orient_frame = tk.StringVar(value="tool")
+        self.fixed_tcp_orient_lock_z = tk.BooleanVar(value=True)
 
         # ── Internal state ──────────────────────────────────────────
         self.fixed_tcp_origin_x: float = 0.0
@@ -152,10 +157,15 @@ class FixedTcpTab(ttk.Frame):
         self._vis_path_fixed: list = []
         self._vis_fixed_frame: Any = None
         self._gp_tcp_busy: bool = False
+        self._gp_last_call: float = -10.0
+        self._gp_last_step: float = -10.0
+        self._preview_hold: bool = False
+        self._preview_job: Optional[str] = None
         self._gp_tcp_prev_rpy: Optional[Tuple[float, float, float]] = None
         self._fixed_tcp_guard: bool = False
 
         self._build_ui()
+        link_feed_to_slider(app, self.fixed_tcp_feed)
 
     # ── Logging helper ──────────────────────────────────────────────
 
@@ -189,6 +199,8 @@ class FixedTcpTab(ttk.Frame):
             "gp_invert_z": self.fixed_tcp_gp_invert_z.get(),
             "gp_period_ms": self.fixed_tcp_gp_period_ms.get(),
             "gp_max_iters": self.fixed_tcp_gp_max_iters.get(),
+            "orient_frame": self.fixed_tcp_orient_frame.get(),
+            "orient_lock_z": self.fixed_tcp_orient_lock_z.get(),
         }
 
     def apply_fixed_tcp_settings(self, data: Any) -> None:
@@ -225,6 +237,9 @@ class FixedTcpTab(ttk.Frame):
         _s(self.fixed_tcp_gp_invert_z, "gp_invert_z", bool)
         _s(self.fixed_tcp_gp_period_ms, "gp_period_ms", int)
         _s(self.fixed_tcp_gp_max_iters, "gp_max_iters", int)
+        if data.get("orient_frame") in ("tool", "world"):
+            self.fixed_tcp_orient_frame.set(data["orient_frame"])
+        _s(self.fixed_tcp_orient_lock_z, "orient_lock_z", bool)
 
     # ── Offset helpers ──────────────────────────────────────────────
 
@@ -282,11 +297,13 @@ class FixedTcpTab(ttk.Frame):
         self, dx: float, dy: float, dz: float, tcp: dict
     ) -> Tuple[float, float, float]:
         mode = (self.fixed_tcp_mode.get() or "world").lower()
+        # Offset z counts down (GUI/gamepad convention). Flip it BEFORE rotating:
+        # flipping the rotated vector mirrors the motion for a tilted tool.
+        dz = -dz
         if mode == "tool":
             roll, pitch, yaw = self._get_fixed_rpy(tcp)
             R = _rpy_to_R(roll, pitch, yaw)
             dx, dy, dz = _apply_rot(R, (dx, dy, dz))
-        dz = -dz
         return dx, dy, dz
 
     def world_to_offset(
@@ -367,8 +384,14 @@ class FixedTcpTab(ttk.Frame):
 
     # ── Apply / execute target ──────────────────────────────────────
 
-    def apply_fixed_target(self, execute: bool = False) -> bool:
-        """Compute target and optionally send the IK move."""
+    def apply_fixed_target(self, execute: bool = False, linear: bool = True) -> bool:
+        """Compute target and optionally send the IK move.
+
+        linear=True: Cartesian straight-line move (MoveL, ACK-streamed) — the TCP
+        stays on the straight path / fixed point while re-orienting.  No stepping
+        fallback in this mode (the fallback would follow the same path).
+        linear=False: legacy single G1 + stepping fallback (gamepad-driven calls).
+        """
         if not self.fixed_tcp_enabled.get():
             return False
         x, y, z, roll, pitch, yaw, dx, dy, dz = self.calc_fixed_target()
@@ -381,6 +404,7 @@ class FixedTcpTab(ttk.Frame):
                     x, y, z, roll, pitch, yaw,
                     feed=float(self.fixed_tcp_feed.get()),
                     allow_out_of_limits=False,
+                    linear=linear,
                 )
             except (RuntimeError, ValueError, ZeroDivisionError) as e:
                 self.app._vis_skip_kin = prev_skip
@@ -390,6 +414,8 @@ class FixedTcpTab(ttk.Frame):
             if ok:
                 self._append_vis_path_fixed((x, y, z))
                 return True
+            if linear:
+                return False
             # Fallback: step toward target with small increments
             try:
                 step = max(0.5, float(self.fixed_tcp_step.get()))
@@ -581,13 +607,14 @@ class FixedTcpTab(ttk.Frame):
     # ── Gamepad methods ─────────────────────────────────────────────
 
     def move_fixed_tcp_gamepad(
-        self, dx: float, dy: float, dz: float, feed: float = 3000
+        self, dx: float, dy: float, dz: float, feed: float = 3000,
+        duration: Optional[float] = None,
     ) -> None:
         """Accumulate incremental XYZ offset and execute a fixed-TCP IK move.
 
         Called on the main thread via ``widget.after(0, ...)`` from the
-        gamepad thread.  Drops stale commands when a previous IK solve is
-        still running to prevent command queue buildup / jerkiness.
+        gamepad thread.  A step is dropped (and the offset kept) while the
+        controller is behind, at a singularity or at a joint limit.
         """
         if not self.fixed_tcp_enabled.get():
             return
@@ -613,35 +640,34 @@ class FixedTcpTab(ttk.Frame):
             def _c(v: float) -> float:
                 return max(-lim, min(lim, float(v)))
 
-            self.fixed_tcp_dx.set(_c(self.fixed_tcp_dx.get() + dx))
-            self.fixed_tcp_dy.set(_c(self.fixed_tcp_dy.get() + dy))
-            self.fixed_tcp_dz.set(_c(self.fixed_tcp_dz.get() + dz))
-
-            if hasattr(self.app, "kinematics_tabs"):
+            if not hasattr(self.app, "kinematics_tabs"):
+                return
+            before = (
+                self.fixed_tcp_dx.get(), self.fixed_tcp_dy.get(), self.fixed_tcp_dz.get(),
+            )
+            self._preview_hold = True  # the preview solves the IK again: do it once, later
+            sent = False
+            try:
+                self.fixed_tcp_dx.set(_c(before[0] + dx))
+                self.fixed_tcp_dy.set(_c(before[1] + dy))
+                self.fixed_tcp_dz.set(_c(before[2] + dz))
                 x, y, z, roll, pitch, yaw, _, _, _ = self.calc_fixed_target()
-                # Normalize RPY to be closest to previous values
-                prev_rpy = self._gp_tcp_prev_rpy
-                if prev_rpy is not None:
-                    roll = _wrap_closest(roll, prev_rpy[0])
-                    pitch = _wrap_closest(pitch, prev_rpy[1])
-                    yaw = _wrap_closest(yaw, prev_rpy[2])
-                self._gp_tcp_prev_rpy = (roll, pitch, yaw)
-
-                prev = getattr(self.app, "_vis_skip_kin", False)
-                self.app._vis_skip_kin = True
                 try:
-                    try:
-                        _max_iters = int(self.fixed_tcp_gp_max_iters.get())
-                    except (ValueError, TypeError):
-                        _max_iters = 15
-                    self.app.kinematics_tabs.move_tcp_pose(
-                        x, y, z, roll, pitch, yaw,
-                        feed=int(feed),
-                        allow_out_of_limits=False,
-                        max_iters=_max_iters,
-                    )
-                finally:
-                    self.app._vis_skip_kin = prev
+                    _max_iters = int(self.fixed_tcp_gp_max_iters.get())
+                except (ValueError, TypeError):
+                    _max_iters = 15
+                sent = self.app.kinematics_tabs.step_tcp_pose(
+                    x, y, z, roll, pitch, yaw, feed=feed, max_iters=_max_iters,
+                    duration=duration,
+                )
+            finally:
+                if not sent:
+                    # Robot did not follow: the offset must not run ahead of it
+                    self.fixed_tcp_dx.set(before[0])
+                    self.fixed_tcp_dy.set(before[1])
+                    self.fixed_tcp_dz.set(before[2])
+                self._preview_hold = False
+                self._schedule_preview()
         except (RuntimeError, ValueError, ZeroDivisionError, AttributeError) as e:
             try:
                 self._log(f"[Gamepad TCP] {e}")
@@ -650,6 +676,167 @@ class FixedTcpTab(ttk.Frame):
         finally:
             self._gp_tcp_busy = False
 
+    # Stick fully deflected, slider 50 % (Mid), mode Normal: "L->XY" mm times this
+    # rate = TCP speed in mm/s (2 mm -> 80 mm/s).  Slider and mode scale it.
+    GP_STEPS_PER_S = 40.0
+    GP_MAX_SPEED = 500.0    # mm/s
+    GP_MAX_STEP_MM = 10.0   # longest single step while the controller is catching up
+    GP_MAX_STEP_S = 0.1
+
+    def jog_fixed_tcp_gamepad(
+        self, sx: float, sy: float, sz: float, factor: float = 1.0,
+    ) -> None:
+        """Stick deflection (-1..1 per axis) -> TCP motion with a defined speed.
+
+        The step length follows the time that really passed, so the speed does not
+        depend on the period, and ticks skipped by the flow control are made up for.
+        """
+        if not self.fixed_tcp_enabled.get() or not self.fixed_tcp_gamepad_mode.get():
+            return
+        kin = getattr(self.app, "kinematics_tabs", None)
+        if kin is None:
+            return
+        try:
+            xy = float(self.fixed_tcp_gp_xy_step.get())
+            z = float(self.fixed_tcp_gp_z_step.get())
+            period = max(0.005, float(self.fixed_tcp_gp_period_ms.get()) / 1000.0)
+        except (ValueError, TypeError, tk.TclError):
+            return
+        k = self.GP_STEPS_PER_S * speed_ratio(self.app) * factor
+        v = [sx * xy * k, sy * xy * k, sz * z * k]
+        speed = _norm(tuple(v))
+        if speed < 0.05:
+            return
+        if speed > self.GP_MAX_SPEED:
+            v = [c * self.GP_MAX_SPEED / speed for c in v]
+            speed = self.GP_MAX_SPEED
+
+        now = time.monotonic()
+        if now - self._gp_last_call > 0.15:     # stick was released in between
+            self._gp_last_step = now - period
+        self._gp_last_call = now
+        start = kin.step_start_joints()
+        if start is None:
+            return                              # controller busy: longer step next time
+        if not kin.step_is_chained():
+            self._refix_if_moved(kin, start)
+        dt = min(now - self._gp_last_step, self.GP_MAX_STEP_S, self.GP_MAX_STEP_MM / speed)
+        if dt <= 0.0:
+            return
+        self._gp_last_step = now
+        self.move_fixed_tcp_gamepad(v[0] * dt, v[1] * dt, v[2] * dt, duration=dt)
+
+    def _refix_if_moved(self, kin: Any, joints: list) -> None:
+        """Take over the current pose if something else moved the robot meanwhile.
+
+        E.g. a Kinematics sequence, Home or a Manual jog.  Otherwise the next step
+        would lead back to the old fixed pose (or be refused as too far away).
+        """
+        from robotrol.kinematics.linear import rot_angle_deg
+
+        def _off() -> Tuple[float, float]:
+            x, y, z, roll, pitch, yaw = self.calc_fixed_target()[:6]
+            return math.dist(pos, (x, y, z)), rot_angle_deg(R, _rpy_to_R(roll, pitch, yaw))
+
+        pos, R = kin.tcp_of_joints(joints)
+        dist, angle = _off()
+        if dist <= 1.0 and angle <= 1.0:
+            return
+        point = self.fixed_tcp_point
+        self._preview_hold = True
+        try:
+            self.update_fixed_from_tcp()
+            self._gp_tcp_prev_rpy = None
+            if (self.fixed_tcp_mode.get() or "").lower() == "point":
+                self.fixed_tcp_point = point    # keep it as long as the tool still points there
+                if point is None or _off()[1] > 5.0:
+                    self._set_tcp_point_from_current()
+        finally:
+            self._preview_hold = False
+            self._schedule_preview()
+        self._log("[Gamepad] Robot was moved meanwhile: fixed pose updated.")
+
+    def jog_fixed_c_gamepad(self, delta_deg: float, feed: float = 3000) -> None:
+        """D-Pad: turn C and hold the new orientation from here on.
+
+        Without taking over the new pose the next stick step would turn C back.
+        """
+        if not self.fixed_tcp_enabled.get() or not hasattr(self.app, "kinematics_tabs"):
+            return
+        kin = self.app.kinematics_tabs
+        try:
+            q = kin.step_joint_c(delta_deg, feed)
+            if q is not None:
+                self._take_over_joints(kin, q)
+        except (RuntimeError, ValueError, AttributeError) as e:
+            self._log(f"[Gamepad C] {e}")
+
+    def jog_tool_axis(self, deflection: float, factor: float = 1.0) -> None:
+        """Hold button / right stick: turn the tool steplessly about its own axis."""
+        self.jog_tool_orient(0.0, 0.0, deflection, factor)
+
+    def jog_tool_orient(
+        self, tilt: float, yaw: float, rotate: float, factor: float = 1.0,
+    ) -> None:
+        """Hold buttons / sticks: re-orient the tool steplessly about the TCP.
+
+        tilt/yaw turn about tool x/y (or world x/y, see the Fixed TCP setting),
+        rotate always about the tool's own axis.  Works with and without Fixed
+        TCP; with it, the new orientation becomes the fixed one, so the next
+        stick step does not turn it back.  In TCP Point mode only rotate is
+        possible: tilting would stop the tool pointing at the point.
+        """
+        kin = getattr(self.app, "kinematics_tabs", None)
+        if kin is None:
+            return
+        fixed = bool(self.fixed_tcp_enabled.get())
+        if fixed and (tilt or yaw) and self.fixed_tcp_mode.get() == "point":
+            now = time.monotonic()
+            if now - getattr(self, "_orient_point_log", -10.0) > 2.0:
+                self._orient_point_log = now
+                self._log("[Tool orient] Tilt/yaw is off in TCP Point mode (only rotate).")
+            tilt = yaw = 0.0
+        try:
+            if self.fixed_tcp_orient_frame.get() == "world" and (tilt or yaw):
+                # World tilt/yaw and tool rotate are different frames: one at a time
+                q = kin.jog_tool_orient(tilt, yaw, 0.0, factor, frame="world")
+                if q is None and rotate:
+                    q = kin.jog_tool_orient(0.0, 0.0, rotate, factor)
+            else:
+                q = kin.jog_tool_orient(tilt, yaw, rotate, factor)
+            if q is not None and fixed:
+                self._take_over_joints(kin, q)
+        except (RuntimeError, ValueError, AttributeError) as e:
+            self._log(f"[Tool orient] {e}")
+
+    def _take_over_joints(self, kin: Any, q: list) -> None:
+        """Make the pose of joints q the fixed pose (offsets back to 0)."""
+        pos, R = kin.tcp_of_joints(q)
+        roll, pitch, yaw = _rpy_from_R(R)
+        self._preview_hold = True
+        try:
+            self.fixed_tcp_origin_x, self.fixed_tcp_origin_y, self.fixed_tcp_origin_z = pos
+            self.fixed_tcp_origin_axes = {ax: float(q[i]) for i, ax in enumerate(kin.dh_axes())}
+            self.fixed_tcp_roll.set(roll)
+            self.fixed_tcp_pitch.set(pitch)
+            self.fixed_tcp_yaw.set(yaw)
+            self._set_fixed_offsets(0.0, 0.0, 0.0)
+            self._gp_tcp_prev_rpy = None
+        finally:
+            self._preview_hold = False
+            self._schedule_preview()
+
+    def _schedule_preview(self) -> None:
+        """Refresh the G-code preview once the gamepad has been quiet for a moment."""
+        if self._preview_job is not None:
+            self.after_cancel(self._preview_job)
+
+        def _run() -> None:
+            self._preview_job = None
+            self._update_fixed_gcode_preview()
+
+        self._preview_job = self.after(250, _run)
+
     def rotate_fixed_tcp_roll(self, delta_deg: float) -> None:
         """Increment fixed TCP roll angle and re-apply (tool rotation)."""
         if not self.fixed_tcp_enabled.get():
@@ -657,7 +844,8 @@ class FixedTcpTab(ttk.Frame):
         try:
             cur_roll = float(self.fixed_tcp_roll.get())
             self.fixed_tcp_roll.set(cur_roll + delta_deg)
-            self.apply_fixed_target(execute=True)
+            # gamepad-driven: small repeated steps -> single G1 (no streaming)
+            self.apply_fixed_target(execute=True, linear=False)
         except (ValueError, TypeError, RuntimeError) as e:
             try:
                 self._log(f"[Gamepad Roll] {e}")
@@ -746,7 +934,7 @@ class FixedTcpTab(ttk.Frame):
         txt.configure(state="disabled")
 
     def _update_fixed_gcode_preview(self) -> None:
-        if not hasattr(self, "_gcode_txt"):
+        if self._preview_hold or not hasattr(self, "_gcode_txt"):
             return
         if not self.fixed_tcp_enabled.get():
             self._emit_fixed_gcode("Fixed mode off")
@@ -924,6 +1112,19 @@ class FixedTcpTab(ttk.Frame):
             row_gp_inv, text="Z", variable=self.fixed_tcp_gp_invert_z)
         chk_inv_z.pack(side=tk.LEFT, padx=(0, 6))
         widgets.extend([chk_inv_x, chk_inv_y, chk_inv_z])
+
+        # Orientation layer (hold LB): left stick = tilt/yaw about the TCP
+        row_orient = ttk.Frame(fixed_wrap)
+        row_orient.pack(fill=tk.X, padx=4, pady=(0, 2))
+        ttk.Label(row_orient, text="LB + stick tilt/yaw:", foreground="gray").pack(
+            side=tk.LEFT, padx=(0, 4))
+        for text, value in (("Tool axes", "tool"), ("World axes", "world")):
+            ttk.Radiobutton(
+                row_orient, text=text, variable=self.fixed_tcp_orient_frame, value=value,
+            ).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Checkbutton(
+            row_orient, text="Lock Z while LB held", variable=self.fixed_tcp_orient_lock_z,
+        ).pack(side=tk.LEFT, padx=(6, 0))
 
         # ── Mode selection ──────────────────────────────────────────
         row_mode = ttk.Frame(fixed_wrap)
@@ -1138,10 +1339,11 @@ class FixedTcpTab(ttk.Frame):
 
         for var in (
             self.fixed_tcp_roll, self.fixed_tcp_pitch, self.fixed_tcp_yaw,
-            self.fixed_tcp_feed, self.fixed_tcp_mode, self.fixed_tcp_enabled,
+            self.fixed_tcp_mode, self.fixed_tcp_enabled,
             self.fixed_tcp_dx, self.fixed_tcp_dy, self.fixed_tcp_dz,
         ):
             var.trace_add("write", lambda *_: self._update_fixed_gcode_preview())
+        self.fixed_tcp_feed.trace_add("write", lambda *_: self._schedule_preview())
 
         self._update_plane_markers()
 
@@ -1350,6 +1552,7 @@ class FixedTcpTab(ttk.Frame):
                 roll, pitch, yaw,
                 feed=feed,
                 allow_out_of_limits=False,
+                linear=True,
             )
 
     # ── Variable trace callbacks ────────────────────────────────────
@@ -1454,6 +1657,9 @@ class FixedTcpTab(ttk.Frame):
             "Mode=Tool frame: offsets are applied in the tool's local axes.",
             "Mode=TCP Point: TCP keeps pointing at a fixed 3D point.",
             "Point dX/dY/dZ: defines the TCP Point relative to current TCP.",
+            "Gamepad right stick left/right: turn the tool steplessly about its own axis.",
+            "Hold LB: left stick up/down = tilt, left/right = yaw about the TCP (Z locked).",
+            "Hold RB: slow motion (x0.1) for moving, rotate, tilt and yaw.",
         ]
         for s in steps:
             ttk.Label(wrap, text="- " + s).pack(anchor="w")

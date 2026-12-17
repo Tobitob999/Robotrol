@@ -28,6 +28,8 @@ from robotrol.config.constants import (
     MOTION_EPS,
 )
 
+from robotrol.gui.speed import with_feed
+
 logger = logging.getLogger(__name__)
 
 
@@ -123,8 +125,9 @@ class ManualControlTab(ttk.Frame):
         self.manual_speed_factor = tk.DoubleVar(value=1 / 20)
 
         # Speed control state
-        self.speed_val = tk.DoubleVar(value=500)
-        self.max_feed = tk.DoubleVar(value=MAX_FEED)
+        # Same variables as the main slider, so that it also controls this tab
+        self.speed_val = getattr(app, "speed_val", None) or tk.DoubleVar(value=500)
+        self.max_feed = getattr(app, "max_feed", None) or tk.DoubleVar(value=MAX_FEED)
         self.speed_mode = tk.StringVar(value="Mid")
 
         # Widget registries (populated during build)
@@ -407,7 +410,8 @@ class ManualControlTab(ttk.Frame):
         gcode = poses.get(key) or self._POSE_FALLBACK.get(key)
         if gcode:
             self.app.send_now("G90")
-            self.app.send_now(gcode)
+            self.app.send_now(with_feed(
+                gcode, max(500.0, _map_speed(self.speed_val.get(), self.max_feed.get()))))
         else:
             self.app.log(f"[Pose] '{key}' not defined in profile")
 
@@ -477,9 +481,12 @@ class ManualControlTab(ttk.Frame):
         self._build_axis_slider_rows(posf)
 
         # Right-side panel (speed + homing + status)
-        wrap = ttk.Frame(self)
-        wrap.pack(side=tk.RIGHT, fill=tk.Y, padx=2, pady=2)
-        self._build_speed_panel(wrap)
+        # Only build when no dedicated SpeedHomingPanel exists (multi-robot mode).
+        # In single-robot mode the app-level SpeedHomingPanel already covers this.
+        if getattr(self.app, "speed_panel", None) is None:
+            wrap = ttk.Frame(self)
+            wrap.pack(side=tk.RIGHT, fill=tk.Y, padx=2, pady=2)
+            self._build_speed_panel(wrap)
 
     def _configure_styles(self) -> None:
         """Set up ttk styles used by manual-control widgets."""

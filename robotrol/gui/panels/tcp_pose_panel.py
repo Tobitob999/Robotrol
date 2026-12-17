@@ -113,6 +113,35 @@ class TcpPosePanel(ttk.Frame):
             justify="left",
         ).pack(anchor="w", padx=8, pady=(0, 6))
 
+        # Turn the tool about its own axis (TCP position and tool axis stay)
+        rot = ttk.Frame(lf)
+        rot.pack(fill=tk.X, padx=6, pady=(0, 6))
+        ttk.Label(rot, text="Tool axis:").pack(side=tk.LEFT)
+        ttk.Button(
+            rot, text="-90°", width=6, command=lambda: self._rotate_tool(-90.0),
+        ).pack(side=tk.LEFT, padx=(4, 2))
+        ttk.Button(
+            rot, text="+90°", width=6, command=lambda: self._rotate_tool(90.0),
+        ).pack(side=tk.LEFT, padx=2)
+
+        # Stepless: turns as long as a button is held (speed = speed slider).
+        # Rotate = about the tool axis; tilt/yaw = about tool x/y (or world x/y,
+        # Fixed TCP tab setting).  The TCP position stays.
+        self._tool_jog_vec = (0.0, 0.0, 0.0)
+        self._tool_jog_job: Optional[str] = None
+        for label, k in (("Rotate:", 2), ("Tilt:", 0), ("Yaw:", 1)):
+            row = ttk.Frame(lf)
+            row.pack(fill=tk.X, padx=6, pady=(0, 4))
+            ttk.Label(row, text=label, width=7).pack(side=tk.LEFT)
+            for text, direction in (("\u25c0 -", -1.0), ("+ \u25b6", 1.0)):
+                vec = tuple(direction if i == k else 0.0 for i in range(3))
+                b = ttk.Button(row, text=text, width=6)
+                b.pack(side=tk.LEFT, padx=(4, 2) if direction < 0 else 2)
+                b.bind("<ButtonPress-1>", lambda _e, v=vec: self._tool_jog_start(v))
+                b.bind("<ButtonRelease-1>", lambda _e: self._tool_jog_stop())
+        ttk.Label(lf, text="(hold to turn about the TCP)", foreground="gray").pack(
+            anchor="w", padx=8, pady=(0, 6))
+
     # ------------------------------------------------------------------
     #  Public API
     # ------------------------------------------------------------------
@@ -138,6 +167,56 @@ class TcpPosePanel(ttk.Frame):
     def get_current_tcp_mm(self) -> Dict[str, float]:
         """Return the currently displayed TCP pose (mm / deg)."""
         return dict(self.current_tcp_pose)
+
+    def _rotate_tool(self, delta_deg: float) -> None:
+        """Button: turn the tool by delta_deg about the TCP vector."""
+        kin = getattr(self.app, "kinematics_tabs", None)
+        fn = getattr(kin, "rotate_tool_axis", None)
+        if not callable(fn):
+            log_fn = getattr(self.app, "log", None)
+            if callable(log_fn):
+                log_fn("Tool rotate: Kinematics tab not available.")
+            return
+        fn(delta_deg)
+
+    TOOL_JOG_PERIOD_MS = 20
+
+    def _tool_jog_start(self, vec: tuple) -> None:
+        self._tool_jog_vec = vec
+        if self._tool_jog_job is None:
+            self._tool_jog_tick()
+
+    def _tool_jog_stop(self) -> None:
+        self._tool_jog_vec = (0.0, 0.0, 0.0)
+        if self._tool_jog_job is not None:
+            self.after_cancel(self._tool_jog_job)
+            self._tool_jog_job = None
+
+    def _tool_jog_tick(self) -> None:
+        self._tool_jog_job = None
+        if not any(self._tool_jog_vec):
+            return
+        # Prefer the app method (Fixed TCP takes over the new orientation)
+        fn = getattr(self.app, "jog_tool_orient", None)
+        if not callable(fn):
+            fn = getattr(getattr(self.app, "kinematics_tabs", None), "jog_tool_orient", None)
+        if not callable(fn):
+            self._tool_jog_vec = (0.0, 0.0, 0.0)
+            return
+        try:
+            fn(*self._tool_jog_vec)
+        finally:
+            self._tool_jog_job = self.after(self.TOOL_JOG_PERIOD_MS, self._tool_jog_tick)
+
+    def set_geom_dh(self, geom_dh: Dict[str, float]) -> None:
+        """API-compat shim with v7.3 ``tcp_pose_module_v3.TcpPosePanel``.
+
+        v2 reads ``app.dh.geom`` from the app on every tick, so the panel
+        does not cache its own geometry — this is a no-op accepted for
+        callers (e.g. ``RobotrolApp._on_profile_changed``) that still call
+        the legacy method.
+        """
+        return None
 
     # ------------------------------------------------------------------
     #  Periodic update

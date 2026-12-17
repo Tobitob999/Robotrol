@@ -43,25 +43,20 @@ class CameraCapture:
 
         #  NEW: camera selection dropdown
         self.combo_var = tk.StringVar()
-        self.available_cameras = self._list_cameras()
-        self.camera_map = {f"Camera {i}": i for i in self.available_cameras}
+        self.available_cameras: list = []
+        self.camera_map: dict = {}
 
         combo_label = ttk.Label(self.ui_frame, text=" Select camera:")
         combo_label.pack(pady=(5, 0))
         self.combo_box = ttk.Combobox(
-            self.ui_frame, textvariable=self.combo_var, values=list(self.camera_map.keys()), state="readonly"
+            self.ui_frame, textvariable=self.combo_var, values=[], state="readonly"
         )
         self.combo_box.pack(pady=(0, 5))
 
-        if self.available_cameras:
-            if self.camera_index in self.available_cameras:
-                idx = self.available_cameras.index(self.camera_index)
-            else:
-                idx = 0
-                self.camera_index = self.available_cameras[0]
-            self.combo_box.current(idx)
-
         self.combo_box.bind("<<ComboboxSelected>>", self._on_camera_change)
+
+        # Scan cameras in background so the main thread never blocks
+        threading.Thread(target=self._scan_cameras_async, daemon=True).start()
         #  ENDE
 
         self.label = ttk.Label(self.ui_frame)
@@ -72,16 +67,34 @@ class CameraCapture:
         self._lock = threading.Lock()
 
     # ============================================================
-    #  Detect camera list
+    #  Detect camera list (runs in background thread)
     # ============================================================
-    def _list_cameras(self, max_index=6):
+    def _scan_cameras_async(self, max_index=6) -> None:
         found = []
         for i in range(max_index):
-            cap = cv2.VideoCapture(i, cv2.CAP_DSHOW)
-            if cap.isOpened():
-                found.append(i)
-                cap.release()
-        return found
+            try:
+                cap = cv2.VideoCapture(i, cv2.CAP_DSHOW)
+                if cap.isOpened():
+                    found.append(i)
+                    cap.release()
+            except Exception:
+                pass
+        try:
+            self.ui_frame.after(0, self._on_scan_done, found)
+        except Exception:
+            pass
+
+    def _on_scan_done(self, found: list) -> None:
+        self.available_cameras = found
+        self.camera_map = {f"Camera {i}": i for i in found}
+        self.combo_box.configure(values=list(self.camera_map.keys()))
+        if found:
+            if self.camera_index in found:
+                idx = found.index(self.camera_index)
+            else:
+                idx = 0
+                self.camera_index = found[0]
+            self.combo_box.current(idx)
     #  ENDE
 
     # ============================================================

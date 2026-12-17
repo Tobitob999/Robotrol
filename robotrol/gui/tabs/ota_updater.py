@@ -24,7 +24,7 @@ class OtaUpdaterTab(ttk.Frame):
         self.updater_frame = FluidNCUpdaterFrame(self, default_ip=default_ip)
 
         # Disable controls when backend does not support OTA
-        client = getattr(self.app, "client", None)
+        client = getattr(self.app, "serial_client", None) or getattr(self.app, "client", None)
         if client and not getattr(client, "supports_ota", True):
             for child in self.winfo_children():
                 try:

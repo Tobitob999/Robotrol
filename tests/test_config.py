@@ -53,7 +53,7 @@ class TestProfileManager:
 
     def test_has_endstops_eb300(self, base_dir, eb300_profile):
         pm = ProfileManager(str(base_dir))
-        assert pm.has_endstops(name="EB300", data=eb300_profile) is False
+        assert pm.has_endstops(name="EB300", data=eb300_profile) is True
 
     def test_has_endstops_moveo(self, base_dir, moveo_profile):
         pm = ProfileManager(str(base_dir))

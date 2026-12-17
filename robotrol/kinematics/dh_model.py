@@ -30,6 +30,7 @@ class DHModel:
         self._dh_rows: List[Dict[str, Any]] = []
         self._post_transform: Dict[str, Any] = {}
         self._geom: Dict[str, float] = _DEFAULT_GEOM_DH.copy()
+        self._tool: Optional[List[List[float]]] = None
 
     # ---- Class methods ----
 
@@ -61,6 +62,7 @@ class DHModel:
 
     def set_from_dict(self, data: Dict[str, Any]) -> None:
         """Load/override the DH model from an in-memory dict."""
+        self._tool = _tool_matrix_from_model(data)
         self._model = dict(data) if isinstance(data, dict) else None
         self._dh_rows = _build_dh_rows_mm_deg(self._model) if self._model else []
         self._post_transform = self._model.get("post_transform", {}) if self._model else {}
@@ -98,12 +100,41 @@ class DHModel:
         return dict(self._post_transform)
 
     @property
+    def tool_matrix(self) -> Optional[List[List[float]]]:
+        """Flange -> TCP as 4x4 (mm), or None if the model defines no tool."""
+        return self._tool
+
+    @property
     def model(self) -> Optional[Dict[str, Any]]:
         """The raw model dict."""
         return self._model
 
 
 # ---- Internal helpers (ported from tcp_pose_module_v3.py) ----
+
+
+def _tool_matrix_from_model(model: Any) -> Optional[List[List[float]]]:
+    """Build the flange -> TCP transform from the optional ``tool`` entry.
+
+    ``{"xyz_mm": [x, y, z], "rpy_deg": [roll, pitch, yaw]}`` in the frame of the
+    last DH row, R = Rz(yaw) * Ry(pitch) * Rx(roll). The TCP z-axis is the
+    approach direction. A malformed entry raises: moving with a wrong TCP is
+    worse than not loading the profile.
+    """
+    tool = model.get("tool") if isinstance(model, dict) else None
+    if tool is None:
+        return None
+    x, y, z = (float(v) for v in tool["xyz_mm"])
+    roll, pitch, yaw = (math.radians(float(v)) for v in tool["rpy_deg"])
+    cr, sr = math.cos(roll), math.sin(roll)
+    cp, sp = math.cos(pitch), math.sin(pitch)
+    cy, sy = math.cos(yaw), math.sin(yaw)
+    return [
+        [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr, x],
+        [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr, y],
+        [-sp, cp * sr, cp * cr, z],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
 
 
 def _clean_joint_map(raw_map: Any) -> Dict[str, float]:

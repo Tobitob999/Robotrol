@@ -2,7 +2,7 @@
   "name": "EB300",
   "version": 1,
   "features": {
-    "has_endstops": false
+    "has_endstops": true
   },
   "endstops": {
     "version": 1,
@@ -350,5 +350,9 @@
       "grip_pause_before_ms": 0,
       "grip_pause_after_ms": 0
     }
+  },
+  "named_poses": {
+    "Pose 1": "G1 X-25.120 Y131.654 Z-112.658 A6.352 B-104.625 C-0.041",
+    "Pose 2": "G1 X-29.870 Y103.916 Z8.291 A-4.523 B-86.285 C-10.922"
   }
 }

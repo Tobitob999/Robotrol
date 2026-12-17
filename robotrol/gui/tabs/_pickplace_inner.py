@@ -8,10 +8,14 @@ import tkinter as tk
 from tkinter import ttk
 
 try:
-    import autocalib_v1 as _autocalib
+    from robotrol.vision import autocalib as _autocalib
     _AUTOCALIB_AVAILABLE = True
 except ImportError:
-    _AUTOCALIB_AVAILABLE = False
+    try:
+        import autocalib_v1 as _autocalib  # legacy top-level shim
+        _AUTOCALIB_AVAILABLE = True
+    except ImportError:
+        _AUTOCALIB_AVAILABLE = False
 
 from robotrol.pickplace.control import config as config_loader
 from robotrol.pickplace.control.app import build_pipeline
@@ -911,7 +915,7 @@ class PickPlaceTab(ttk.Frame):
                     )
                     # Provide explicit joint hint so IK starts from actual position
                     kw._initial_joints_next = list(joints_init)
-                    ok = kt.move_tcp_pose(x_now, y_now, z_safe, roll0, pitch0, yaw0, feed=feed)
+                    ok = kt.move_tcp_pose(x_now, y_now, z_safe, roll0, pitch0, yaw0, feed=feed, linear=True)
                     if not ok:
                         raise RuntimeError("Initial safe-Z retreat failed")
                     self._wait_for_idle()
@@ -953,7 +957,8 @@ class PickPlaceTab(ttk.Frame):
                                     kw.exec.axis_positions[ax] = float(val)
                             kw._initial_joints_next = kw._get_current_joint_list()
                         ok = kt.move_tcp_pose(
-                            p_safe[0], p_safe[1], p_safe[2], roll, pitch, yaw, feed=feed
+                            p_safe[0], p_safe[1], p_safe[2], roll, pitch, yaw, feed=feed,
+                            linear=True,
                         )
                         if not ok:
                             raise RuntimeError("Move to safe failed")
@@ -967,7 +972,8 @@ class PickPlaceTab(ttk.Frame):
                                     kw.exec.axis_positions[ax] = float(val)
                             kw._initial_joints_next = kw._get_current_joint_list()
                         ok = kt.move_tcp_pose(
-                            p_touch[0], p_touch[1], p_touch[2], roll, pitch, yaw, feed=feed
+                            p_touch[0], p_touch[1], p_touch[2], roll, pitch, yaw, feed=feed,
+                            linear=True,
                         )
                         if not ok:
                             raise RuntimeError("Move to touch failed")
@@ -1081,7 +1087,7 @@ class PickPlaceTab(ttk.Frame):
                 def _move(label, pos, r, p, y):
                     _refresh()
                     self._log(f"  -> {label}")
-                    ok = kt.move_tcp_pose(pos[0], pos[1], pos[2], r, p, y, feed=feed)
+                    ok = kt.move_tcp_pose(pos[0], pos[1], pos[2], r, p, y, feed=feed, linear=True)
                     if not ok:
                         raise RuntimeError(f"Move to {label} failed")
                     self._wait_for_idle()
@@ -2304,6 +2310,7 @@ class PickPlaceTab(ttk.Frame):
                         pitch,
                         yaw,
                         feed=fast_feed,
+                        linear=True,
                     )
                     if not ok:
                         return False
@@ -2316,6 +2323,7 @@ class PickPlaceTab(ttk.Frame):
                         pitch,
                         yaw,
                         feed=slow_feed,
+                        linear=True,
                     )
 
                 self._execute_app.send_now("M3 S0")
@@ -2471,7 +2479,7 @@ class PickPlaceTab(ttk.Frame):
 
     def _init_pipeline(self):
         try:
-            self._pipeline, self._configs = build_pipeline(self._base_dir)
+            self._pipeline, self._configs = build_pipeline(self._base_dir, execute_app=self._execute_app)
             self._attach_camera_capture()
             lr = self._ensure_learner()
             lr.sync_baseline_from_configs(self._configs)

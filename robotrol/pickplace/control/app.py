@@ -2,8 +2,8 @@ import os
 
 from robotrol.pickplace.control.config import load_all_configs
 from robotrol.pickplace.control.pipeline import PickPlacePipeline
-from robotrol.pickplace.control.robot import MockRobot
-from robotrol.pickplace.control.gripper import MockGripper
+from robotrol.pickplace.control.robot import MockRobot, RobotrolSerialRobot
+from robotrol.pickplace.control.gripper import MockGripper, ServoGripper
 from robotrol.pickplace.control.executor import TrajectoryExecutor
 from robotrol.pickplace.perception.camera import build_camera
 from robotrol.pickplace.perception.pose_estimator import PoseEstimator
@@ -11,7 +11,7 @@ from robotrol.pickplace.planning.grasp_planner import GraspPlanner
 from robotrol.pickplace.planning.place_planner import PlacePlanner
 
 
-def build_pipeline(base_dir: str):
+def build_pipeline(base_dir: str, execute_app=None):
     configs = load_all_configs(base_dir)
     frames_cfg = configs["system"].get("frames", {})
 
@@ -26,9 +26,15 @@ def build_pipeline(base_dir: str):
         tnt_cfg=configs.get("tnt", {}),
     )
 
-    robot = MockRobot()
-    gripper = MockGripper(configs["robot"].get("gripper", {}))
-    executor = TrajectoryExecutor(robot, gripper, configs["robot"])
+    robot_cfg = configs["robot"]
+    robot_mode = robot_cfg.get("robot_mode", "mock")
+    if robot_mode == "real" and execute_app is not None:
+        robot = RobotrolSerialRobot(execute_app, robot_cfg)
+        gripper = ServoGripper(execute_app, robot_cfg.get("gripper", {}))
+    else:
+        robot = MockRobot()
+        gripper = MockGripper(robot_cfg.get("gripper", {}))
+    executor = TrajectoryExecutor(robot, gripper, robot_cfg)
 
     grasp_planner = GraspPlanner(configs["cube"])
     place_planner = PlacePlanner(configs["grid"], configs["cube"])

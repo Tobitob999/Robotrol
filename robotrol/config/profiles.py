@@ -20,7 +20,13 @@ DEFAULT_PROFILE = "Moveo"
 PROFILE_FILES: Dict[str, str] = {
     "Moveo": "Moveo.json",
     "EB15_red": "EB15_red.json",
+    "EB15_blue": "EB15_blue.json",
+    "EB15_green": "EB15_green.json",
+    "EB15_yellow": "EB15_yellow.json",
+    "EB15_orange": "EB15_orange.json",
     "EB300": "EB300.json",
+    "EB65": "EB65.json",
+    "PAROL6": "PAROL6.json",
 }
 
 LEGACY_FILES: Dict[str, str] = {
@@ -218,11 +224,20 @@ class ProfileManager:
             path = os.path.join(base, filename)
             if os.path.isfile(path):
                 return path
+            path = os.path.join(base, "profiles", filename)
+            if os.path.isfile(path):
+                return path
         return None
 
     def _profile_path(self, name: str) -> str:
         base = _resolve_write_base_dir(self._base_dir)
         filename = PROFILE_FILES.get(name, f"{name}.json")
+        profiles_subdir = os.path.join(base, "profiles", filename)
+        if os.path.isfile(profiles_subdir):
+            return profiles_subdir
+        profiles_dir = os.path.join(base, "profiles")
+        if os.path.isdir(profiles_dir):
+            return profiles_subdir
         return os.path.join(base, filename)
 
     def _build_from_legacy(self, name: str) -> Dict[str, Any]:

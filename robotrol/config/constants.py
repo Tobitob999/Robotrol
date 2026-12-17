@@ -34,7 +34,7 @@ DEFAULT_ENDSTOP_LIMITS = {
 }
 
 # ── Profiles known to have no endstops ────────────────────────────────────────
-NO_ENDSTOP_PROFILES = {"eb15_red", "eb300"}
+NO_ENDSTOP_PROFILES: set = set()
 
 # ── Compiled regex patterns ───────────────────────────────────────────────────
 GC_RE = re.compile(r"\[GC:(.+)\]")

@@ -1,0 +1,212 @@
+# FluidNC config - PAROL6 (Source Robotics) on custom Robo board (FluidNC v4.1.1)
+# Board, pins, drivers, stepping, PWM as config_EB15_Yellow.yml. Units: "mm" = degrees.
+#
+# Axis mapping of this robot, base to flange: A X Y B Z C (since 2026-12-14)
+#   A=J1 base, X=J2 shoulder, Y=J3 elbow, B=J4 forearm roll, Z=J5 wrist pitch, C=J6 flange
+#   The robotrol profile PAROL6.json must use the same mapping.
+# Direction pins of Y and B are inverted (:low, since 2026-12-15) so that + is DH-positive.
+#
+# steps_per_mm = 200 * MICROSTEPS / 360 * gear_ratio
+# ASSUMPTION: MICROSTEPS = 16. If the drivers run at 32, DOUBLE all steps_per_mm.
+#   Check first: command 90 deg on C and measure. Homing angles depend on this.
+#
+# HOMING ($H): X Y A B C together (cycle 1), C pulls off 180 deg to C=0, then Z (cycle 2)
+#   Z may only home with C at 0: never run $HZ alone before C is homed.
+#   A, B, C and Z home in + direction, X and Y in - direction.
+#   Axes sharing a cycle all seek for the time of the slowest one. Keep
+#   max_travel_mm / seek_mm_per_min equal (0.15 min) for X Y A B C, otherwise an axis with
+#   a failed sensor turns further than its max_travel. FluidNC replans whenever one axis
+#   arrives, so a failed sensor can still cause more travel: watch the first runs.
+#   homing_runs is 1: feed_mm_per_min is only the pull-off speed (C dominates).
+#
+# SPEED: max_rate/acceleration raised 2026-12-15 (step 1, not yet load-tested). Source Robotics
+#   limits in deg/min: A 7910, X 4219, Y 5968, B 8438, Z 8438, C 9112.
+#
+#   Directions and switch angles come from the Source Robotics firmware
+#   (motor_init.cpp, main.cpp) converted to robotrol zero (L-pose):
+#   X = J2 + 90, Y = J3 - 180, C = J6 - 360. They are reference-robot values, NOT yet
+#   measured on this robot. Each motor must turn in DH-positive direction first.
+#
+# mpos_mm = angle AFTER pull-off, not at the switch:
+#   negative homing: switch angle + pulloff_mm;  positive homing: switch angle - pulloff_mm
+#   Correction: new mpos_mm = old mpos_mm - (displayed angle at the true zero pose)
+#
+# max_travel_mm bounds the homing seek (x seek_scaler). soft_limits stay off until
+#   the switch angles are verified.
+board: ESP32
+name: PAROL6
+stepping:
+  engine: RMT
+  idle_ms: 255
+  pulse_us: 4
+  dir_delay_us: 1
+  disable_delay_us: 0
+spi:
+  miso_pin: NO_PIN
+  mosi_pin: NO_PIN
+  sck_pin: NO_PIN
+sdcard:
+  cs_pin: NO_PIN
+  card_detect_pin: NO_PIN
+  frequency_hz: 8000000
+kinematics:
+  Cartesian: null
+axes:
+  homing_runs: 1
+  a:
+    # J1 base, gear 6.4, inductive sensor. Switch angle UNCERTAIN, measure it!
+    # switch at 149.65 (measured 2026-12-15; A=0 = arm in line with the electronics box)
+    steps_per_mm: 56.889
+    max_rate_mm_per_min: 5500
+    acceleration_mm_per_sec2: 100
+    max_travel_mm: 230
+    soft_limits: false
+    homing:
+      cycle: 1
+      mpos_mm: 142.15
+      positive_direction: true
+      seek_mm_per_min: 1533
+      feed_mm_per_min: 300
+      settle_ms: 100
+      seek_scaler: 1.1
+      feed_scaler: 1.5
+    motor0:
+      limit_neg_pin: NO_PIN
+      limit_pos_pin: gpio.4:low:pu
+      limit_all_pin: NO_PIN
+      pulloff_mm: 7.5
+      standard_stepper:
+        step_pin: gpio.21
+        direction_pin: gpio.22
+  b:
+    # J4 forearm roll, gear 4, inductive sensor.
+    # Switch angle UNCERTAIN, measure it!
+    # switch at 53.44 (zero shifted by +90 on 2026-12-15, was 143.44; checked on robot: Z+ lifts the hand at B=0)
+    steps_per_mm: 35.556
+    max_rate_mm_per_min: 8400
+    acceleration_mm_per_sec2: 300
+    max_travel_mm: 260
+    soft_limits: false
+    homing:
+      cycle: 1
+      mpos_mm: 38.44
+      positive_direction: true
+      seek_mm_per_min: 1733
+      feed_mm_per_min: 600
+      settle_ms: 100
+      seek_scaler: 1.1
+      feed_scaler: 1.5
+    motor0:
+      limit_neg_pin: NO_PIN
+      limit_pos_pin: gpio.5:low:pu
+      limit_all_pin: NO_PIN
+      pulloff_mm: 15
+      standard_stepper:
+        step_pin: gpio.32
+        direction_pin: gpio.33:low
+  c:
+    # J6 flange, gear 10, inductive sensor.
+    # pulloff 180 is intentional: it parks C at 0, where Z can home (per user 2026-12-15).
+    # switch at 180.0
+    steps_per_mm: 88.889
+    max_rate_mm_per_min: 8400
+    acceleration_mm_per_sec2: 375
+    max_travel_mm: 360
+    soft_limits: false
+    homing:
+      cycle: 1
+      mpos_mm: 0
+      positive_direction: true
+      seek_mm_per_min: 2400
+      feed_mm_per_min: 6000
+      settle_ms: 100
+      seek_scaler: 1.1
+      feed_scaler: 1.1
+    motor0:
+      limit_neg_pin: NO_PIN
+      limit_pos_pin: gpio.12:low:pu
+      limit_all_pin: NO_PIN
+      pulloff_mm: 180
+      standard_stepper:
+        step_pin: gpio.23
+        direction_pin: gpio.25
+  x:
+    # J2 shoulder, gear 20, switch
+    # switch at -55.09
+    steps_per_mm: 177.778
+    max_rate_mm_per_min: 3400
+    acceleration_mm_per_sec2: 75
+    max_travel_mm: 120
+    soft_limits: false
+    homing:
+      cycle: 1
+      mpos_mm: -51.09
+      positive_direction: false
+      seek_mm_per_min: 800
+      feed_mm_per_min: 130
+      settle_ms: 100
+      seek_scaler: 1.1
+      feed_scaler: 1.5
+    motor0:
+      limit_neg_pin: gpio.13:low:pu
+      limit_pos_pin: NO_PIN
+      limit_all_pin: NO_PIN
+      pulloff_mm: 4
+      standard_stepper:
+        step_pin: gpio.26
+        direction_pin: gpio.27
+  y:
+    # J3 elbow, gear 20*38/42 = 18.0952, switch
+    # switch at -71.56
+    steps_per_mm: 160.847
+    max_rate_mm_per_min: 4700
+    acceleration_mm_per_sec2: 100
+    max_travel_mm: 195
+    soft_limits: false
+    homing:
+      cycle: 1
+      mpos_mm: -67.56
+      positive_direction: false
+      seek_mm_per_min: 1300
+      feed_mm_per_min: 140
+      settle_ms: 100
+      seek_scaler: 1.1
+      feed_scaler: 1.5
+    motor0:
+      limit_neg_pin: gpio.14:low:pu
+      limit_pos_pin: NO_PIN
+      limit_all_pin: NO_PIN
+      pulloff_mm: 4
+      standard_stepper:
+        step_pin: gpio.16
+        direction_pin: gpio.17:low
+  z:
+    # J5 wrist pitch, gear 4, switch. Needs C in position. Switch angle depends on the tool
+    # (-125.16 = pneumatic gripper holder, -112.99 = SSG-48)
+    # switch at 125.16 (PROVISIONAL: sign mirrored 2026-12-15, measure it!)
+    steps_per_mm: 35.556
+    max_rate_mm_per_min: 8400
+    acceleration_mm_per_sec2: 300
+    max_travel_mm: 250
+    soft_limits: false
+    homing:
+      cycle: 2
+      mpos_mm: 110.16
+      positive_direction: true
+      seek_mm_per_min: 2500
+      feed_mm_per_min: 1500
+      settle_ms: 100
+      seek_scaler: 1.1
+      feed_scaler: 1.5
+    motor0:
+      limit_neg_pin: NO_PIN
+      limit_pos_pin: gpio.15:low:pu
+      limit_all_pin: NO_PIN
+      pulloff_mm: 15
+      standard_stepper:
+        step_pin: gpio.18
+        direction_pin: gpio.19
+pwm:
+  pwm_hz: 50
+  output_pin: gpio.2
+  speed_map: 0=5% 1000=10%

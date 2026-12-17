@@ -9,12 +9,14 @@ to GUI panels/tabs via a thin coordination layer.
 from __future__ import annotations
 
 import logging
+import time
 import tkinter as tk
 from tkinter import ttk
 from typing import Any, Dict, Optional
 
 from robotrol.config.constants import AXES, MOTION_EPS, SOFTMAX_RE
 from robotrol.config.app_config import AppConfig
+from robotrol.config.limits import parse_axis_limits
 from robotrol.config.profiles import ProfileManager
 from robotrol.serial.client import SerialClient
 from robotrol.serial.protocol import parse_status_line, parse_softmax, is_homing_command
@@ -63,6 +65,7 @@ def _try_tab(module_path: str, class_name: str, label: str):
     _TAB_REGISTRY.append((module_path, class_name, label))
 
 _try_tab("robotrol.gui.tabs.manual_control", "ManualControlTab", "Manual")
+_try_tab("robotrol.gui.tabs.programming", "ProgrammingTab", "Programming")
 _try_tab("robotrol.gui.tabs.endstops", "EndstopsTab", "Endstops")
 _try_tab("robotrol.gui.tabs.vision", "VisionTab", "Vision")
 _try_tab("robotrol.gui.tabs.chess_vision", "ChessVisionTab", "Chess Vision")
@@ -78,13 +81,16 @@ _try_tab("robotrol.gui.tabs.simulation_pose", "SimulationPoseTab", "Simulation /
 
 logger = logging.getLogger(__name__)
 
+# Without a status report for this long, endstops/state are shown as unknown.
+STATUS_TIMEOUT_S = 2.0
+
 
 class RobotrolApp:
     """Main window coordinator.  Connects backend to GUI."""
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("Robotrol V7.4")
+        self.root.title("Robotrol V7.5")
         self.root.geometry("1150x1000")
 
         # ── Backend (no tkinter dependencies) ────────────────────────────
@@ -108,7 +114,12 @@ class RobotrolApp:
         self.mpos: Dict[str, float] = {ax: 0.0 for ax in AXES}
         self.wco: Dict[str, float] = {ax: 0.0 for ax in AXES}
         self.machine_state: str = "Unknown"
+        # Live-status watchdog: see _check_status_stale()
+        self._last_status_time: float = 0.0
+        self._status_shown_live: bool = False
         self.hw_limits: Dict[str, tuple] = {}
+        self.axis_limits: Dict[str, tuple] = parse_axis_limits(None)
+        self.endstop_limits_enabled: bool = True
         self.can_global_home: bool = True
         self.can_axis_home: bool = True
         self._use_wpos: bool = False
@@ -185,10 +196,12 @@ class RobotrolApp:
             # Expose speed slider DoubleVar at app level (gamepad polling loop
             # reads ``execute_app.speed_val.get()``).
             self.speed_val: tk.DoubleVar = self.speed_panel.speed_val
+            self.max_feed: tk.DoubleVar = self.speed_panel.max_feed
         else:
             # Fallback when speed panel module is unavailable: keep the
             # standalone status and TCP widgets so the GUI is still usable.
             self.speed_val = tk.DoubleVar(value=500.0)
+            self.max_feed = tk.DoubleVar(value=15000.0)
             if StatusBlock is not None:
                 self.status_block = StatusBlock(wrap, self)
                 self.status_block.pack(side="top", fill="x")
@@ -208,6 +221,9 @@ class RobotrolApp:
 
         # Mirror other tab refs that v7.3 sub-modules look for on execute_app
         self.kinematics_tabs = self._tabs.get("Kinematics")
+        # Pick & Place slows the slider feed down by the Manual factor (v7.3)
+        manual_tab = self._tabs.get("Manual")
+        self.manual_speed_factor = getattr(manual_tab, "manual_speed_factor", None)
         vision_tab = self._tabs.get("Vision")
         if vision_tab is not None:
             cam = getattr(vision_tab, "cam", None)
@@ -245,7 +261,30 @@ class RobotrolApp:
                 self.serial.send_line(self.serial.status_query_line())
             except Exception:
                 pass
+        self._check_status_stale()
         self.root.after(200, self._poll_status)
+
+    def _check_status_stale(self) -> None:
+        """Clear endstops and state display once the controller stops reporting.
+
+        Covers a regular disconnect as well as a pulled USB cable or a
+        powered-off controller, where the port object still looks open.
+        """
+        if not self._status_shown_live:
+            return
+        connected = self.serial.ser is not None
+        age = time.monotonic() - self._last_status_time
+        if connected and age < STATUS_TIMEOUT_S:
+            return
+
+        # Display only: machine_state stays untouched, MoveL planning reads it.
+        self._status_shown_live = False
+        if self.status_block is not None:
+            self.status_block.update_state(
+                "No response" if connected else "Disconnected"
+            )
+        if self.speed_panel is not None:
+            self.speed_panel.clear_endstop_pins()
 
     # ──────────────────────────────────────────────────────────────────────
     #  Profile section access (compat shim for v7.3 monolith API)
@@ -282,11 +321,17 @@ class RobotrolApp:
         "fixed_tcp_sync_pending",
         "fixed_tcp_user_dragging",
         "fixed_tcp_stable_count",
+        "fixed_tcp_orient_frame",
+        "fixed_tcp_orient_lock_z",
     )
 
     _FIXED_TCP_METHODS = (
         "fix_tcp_from_gamepad",
         "move_fixed_tcp_gamepad",
+        "jog_fixed_tcp_gamepad",
+        "jog_fixed_c_gamepad",
+        "jog_tool_axis",
+        "jog_tool_orient",
     )
 
     def _bind_fixed_tcp_forwarding(self) -> None:
@@ -559,6 +604,11 @@ class RobotrolApp:
             except Exception as exc2:
                 logger.error("Failed to load default profile: %s", exc2)
 
+    def update_axis_limits(self) -> None:
+        """Take the joint limits for TCP moves and Manual from the profile."""
+        self.axis_limits = parse_axis_limits(self.profile_mgr.get_section("endstops"))
+        self.endstop_limits_enabled = True
+
     def _on_profile_changed(self, name: str, data: Dict[str, Any]) -> None:
         """Callback when the active profile changes.
 
@@ -571,6 +621,11 @@ class RobotrolApp:
             self.GEOM_DH = dict(self.dh.geom) if self.dh and hasattr(self.dh, "geom") else {}
         except Exception:
             self.GEOM_DH = {}
+
+        self.update_axis_limits()
+        endstops_tab = self._tabs.get("Endstops") if hasattr(self, "_tabs") else None
+        if endstops_tab is not None:
+            endstops_tab.show_profile_limits()
 
         # Update homing capability flags
         has_endstops = self.profile_mgr.has_endstops(name, data)
@@ -642,6 +697,7 @@ class RobotrolApp:
 
         # Controller reboot / alarm resets G92 state
         if line.startswith("Grbl ") or line.startswith("ALARM"):
+            self.queue.notify_reset()
             self._use_wpos = False
             self.wco = {ax: 0.0 for ax in AXES}
 
@@ -663,6 +719,7 @@ class RobotrolApp:
 
     def _apply_status(self, status: Dict[str, Any]) -> None:
         """Apply parsed status data to internal state and schedule UI update."""
+        self._last_status_time = time.monotonic()
         state = status.get("state")
         if state:
             self.machine_state = state
@@ -676,26 +733,22 @@ class RobotrolApp:
         if wco_update:
             self.wco.update(wco_update)
 
-        # Keep mpos updated
+        # Keep mpos updated — always subtract WCO so mpos = work position
         if mpos:
             for ax, val in mpos.items():
                 if ax in AXES:
-                    if self._use_wpos:
-                        self.mpos[ax] = val - self.wco.get(ax, 0.0)
-                    else:
-                        self.mpos[ax] = val
+                    self.mpos[ax] = val - self.wco.get(ax, 0.0)
 
-        # Determine display positions
-        if self._use_wpos and wpos:
+        # Determine display positions (always work coordinates)
+        if wpos:
             pose_src = wpos
-        elif self._use_wpos and mpos:
-            # FluidNC $10=1 doesn't send WPos — compute from WCO
+        elif mpos:
             pose_src = {
                 ax: mpos[ax] - self.wco.get(ax, 0.0)
                 for ax in mpos
             }
         else:
-            pose_src = mpos if mpos else wpos
+            pose_src = {}
 
         # Update axis positions
         updated = False
@@ -741,6 +794,7 @@ class RobotrolApp:
 
         Called on the main thread via ``root.after``.
         """
+        self._status_shown_live = True
         if self.status_block is not None and state and hasattr(self.status_block, "update_state"):
             try:
                 self.status_block.update_state(state)
@@ -859,10 +913,24 @@ class RobotrolApp:
         if stripped.startswith("$H"):
             self._use_wpos = False
             self.wco = {ax: 0.0 for ax in AXES}
+        _su = stripped.upper().replace(" ", "")
+        if _su.startswith("G92.1") or _su.startswith("G92.2"):
+            self._use_wpos = False
+            self.wco = {ax: 0.0 for ax in AXES}
+        elif _su.startswith("G92") and not _su.startswith("G92."):
+            for ax in AXES:
+                self.wco[ax] = self.mpos.get(ax, 0.0)
+            self._use_wpos = True
+            for ax in AXES:
+                self.mpos[ax] = 0.0
+                self.axis_positions[ax] = 0.0
 
         try:
             self.broadcast_mgr.send_line(stripped)
             self.log("TX: " + stripped)
+            if stripped.startswith("$H"):
+                self.broadcast_mgr.send_line("G92.1")
+                self.log("TX: G92.1")
         except Exception as exc:
             self.log(f"Send error: {exc}")
 

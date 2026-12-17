@@ -30,8 +30,12 @@ def _get_base_dir() -> str:
 
 
 _BASE_DIR = _get_base_dir()
-_VISUALIZER_SCRIPT = os.path.join(_BASE_DIR, "robosim_visualizer_v90.py")
-_VISUALIZER_EXE = os.path.join(_BASE_DIR, "robosim_visualizer_v90.exe")
+_VISUALIZER_EXE = os.path.join(_BASE_DIR, "Robotrol_Visualizer.exe")
+# Project root = 3 levels up from robotrol/gui/tabs/ in dev, or exe dir when frozen
+_ROOT_DIR = _BASE_DIR if getattr(sys, "frozen", False) else os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+)
+_VISUALIZER_SCRIPT = os.path.join(_ROOT_DIR, "run_visualizer.py")
 _VISUALIZER_TAG = "RoboSim Control Center"
 
 
@@ -103,7 +107,7 @@ class SimulationPoseTab(ttk.Frame):
                     log_fp = None
                 subprocess.Popen(
                     [sys.executable, _VISUALIZER_SCRIPT],
-                    cwd=_BASE_DIR,
+                    cwd=_ROOT_DIR,
                     stdout=log_fp or subprocess.DEVNULL,
                     stderr=log_fp or subprocess.STDOUT,
                 )

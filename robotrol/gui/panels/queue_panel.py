@@ -27,7 +27,7 @@ class QueuePanel(ttk.Frame):
     app : object
         Application root.  Expected attributes:
         - ``app.queue`` — :class:`~robotrol.queue.gcode_queue.GCodeQueue`
-        - ``app.serial`` — serial client with ``send(line)`` method
+        - ``app.send_now(cmd)`` — immediate send with homing lock and TX log
     """
 
     def __init__(self, parent: tk.Widget, app: object) -> None:
@@ -187,11 +187,8 @@ class QueuePanel(ttk.Frame):
         if not cmd:
             return
         self._cli_history.add(cmd)
-        try:
-            self.app.serial.send(cmd)  # type: ignore[attr-defined]
-            self.log(f"> {cmd}")
-        except AttributeError:
-            self.log(f"[ERR] serial not available")
+        # Same path as all other buttons: homing lock, WCO handling, TX log
+        self.app.send_now(cmd)  # type: ignore[attr-defined]
         self.entry_cmd.delete(0, tk.END)
 
     # ------------------------------------------------------------------

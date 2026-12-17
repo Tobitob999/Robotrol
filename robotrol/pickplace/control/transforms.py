@@ -111,6 +111,21 @@ def rotation_matrix_from_quaternion(q):
     ]
 
 
+def rpy_from_matrix(T):
+    """Extract ZYX Euler angles (degrees) from a 4×4 homogeneous transform."""
+    R = extract_rotation(T)
+    sy = math.sqrt(R[0][0] * R[0][0] + R[1][0] * R[1][0])
+    if sy > 1e-6:
+        roll = math.degrees(math.atan2(R[2][1], R[2][2]))
+        pitch = math.degrees(math.atan2(-R[2][0], sy))
+        yaw = math.degrees(math.atan2(R[1][0], R[0][0]))
+    else:
+        roll = math.degrees(math.atan2(-R[1][2], R[1][1]))
+        pitch = math.degrees(math.atan2(-R[2][0], sy))
+        yaw = 0.0
+    return roll, pitch, yaw
+
+
 def quaternion_from_rotation_matrix(R):
     t = R[0][0] + R[1][1] + R[2][2]
     if t > 0.0:

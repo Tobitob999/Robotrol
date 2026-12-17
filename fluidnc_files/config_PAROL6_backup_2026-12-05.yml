@@ -1,0 +1,185 @@
+# FluidNC config — PAROL6 (Source Robotics) on custom Robo board
+# Derived from config_EB15_Yellow.yml: same board, pins, drivers, stepping, PWM.
+# Units: "mm" = degrees (joint axes), as on EB15.
+#
+# Axis mapping (as robotrol profile PAROL6.json):
+#   A=J1 base, X=J2 shoulder, Y=J3 elbow, Z=J4 forearm roll, B=J5 wrist pitch, C=J6 flange
+#
+# steps_per_mm = 200 * MICROSTEPS / 360 * gear_ratio
+# ASSUMPTION: MICROSTEPS = 16 (EB15 values then = gear 19.2 / 96).
+#   If the drivers run at 32 microsteps, DOUBLE all steps_per_mm values.
+#   (16 is the safe side: a wrong guess moves half the angle, not double.)
+# PAROL6 gear ratios: J1 6.4, J2 20, J3 20*38/42=18.0952, J4 4, J5 4, J6 10
+#
+# HOMING: cycle 0 (disabled) on all axes until switch side/direction and
+#   mpos_mm are measured on the real robot. mpos_mm = joint angle at the switch,
+#   relative to robotrol zero (L-pose: upper arm vertical, forearm horizontal).
+#   Then set cycle (EB15: all 1) and positive_direction per axis.
+board: ESP32
+name: PAROL6
+stepping:
+  engine: RMT
+  idle_ms: 255
+  pulse_us: 4
+  dir_delay_us: 1
+  disable_delay_us: 0
+spi:
+  miso_pin: NO_PIN
+  mosi_pin: NO_PIN
+  sck_pin: NO_PIN
+sdcard:
+  cs_pin: NO_PIN
+  card_detect_pin: NO_PIN
+  frequency_hz: 8000000
+kinematics:
+  Cartesian: null
+axes:
+  homing_runs: 2
+  a:
+    # J1 base, gear 6.4
+    steps_per_mm: 56.889
+    max_rate_mm_per_min: 3000
+    acceleration_mm_per_sec2: 100
+    max_travel_mm: 10000
+    soft_limits: false
+    homing:
+      cycle: 0
+      mpos_mm: 0
+      positive_direction: true
+      seek_mm_per_min: 1000
+      feed_mm_per_min: 500
+      settle_ms: 30
+      seek_scaler: 1.1
+      feed_scaler: 1.1
+    motor0:
+      limit_neg_pin: NO_PIN
+      limit_pos_pin: NO_PIN
+      limit_all_pin: gpio.4:low:pu
+      pulloff_mm: 3
+      standard_stepper:
+        step_pin: gpio.21
+        direction_pin: gpio.22
+  b:
+    # J5 wrist pitch, gear 4
+    steps_per_mm: 35.556
+    max_rate_mm_per_min: 4000
+    acceleration_mm_per_sec2: 300
+    max_travel_mm: 10000
+    soft_limits: false
+    homing:
+      cycle: 0
+      mpos_mm: 0
+      positive_direction: true
+      seek_mm_per_min: 1500
+      feed_mm_per_min: 750
+      settle_ms: 30
+      seek_scaler: 1.1
+      feed_scaler: 1.1
+    motor0:
+      limit_neg_pin: NO_PIN
+      limit_pos_pin: NO_PIN
+      limit_all_pin: gpio.5:low:pu
+      pulloff_mm: 3
+      standard_stepper:
+        step_pin: gpio.32
+        direction_pin: gpio.33
+  c:
+    # J6 flange, gear 10
+    steps_per_mm: 88.889
+    max_rate_mm_per_min: 6000
+    acceleration_mm_per_sec2: 500
+    max_travel_mm: 10000
+    soft_limits: false
+    homing:
+      cycle: 0
+      mpos_mm: 0
+      positive_direction: false
+      seek_mm_per_min: 2000
+      feed_mm_per_min: 1000
+      settle_ms: 30
+      seek_scaler: 1.1
+      feed_scaler: 1.1
+    motor0:
+      limit_neg_pin: NO_PIN
+      limit_pos_pin: NO_PIN
+      limit_all_pin: gpio.12:low:pu
+      pulloff_mm: 6
+      standard_stepper:
+        step_pin: gpio.23
+        direction_pin: gpio.25
+  x:
+    # J2 shoulder, gear 20
+    steps_per_mm: 177.778
+    max_rate_mm_per_min: 2000
+    acceleration_mm_per_sec2: 100
+    max_travel_mm: 10000
+    soft_limits: false
+    homing:
+      cycle: 0
+      mpos_mm: 0
+      positive_direction: true
+      seek_mm_per_min: 1000
+      feed_mm_per_min: 500
+      settle_ms: 30
+      seek_scaler: 1.1
+      feed_scaler: 1.1
+    motor0:
+      limit_neg_pin: NO_PIN
+      limit_pos_pin: NO_PIN
+      limit_all_pin: gpio.13:low:pu
+      pulloff_mm: 3
+      standard_stepper:
+        step_pin: gpio.26
+        direction_pin: gpio.27
+  y:
+    # J3 elbow, gear 20*38/42 = 18.0952
+    steps_per_mm: 160.847
+    max_rate_mm_per_min: 2000
+    acceleration_mm_per_sec2: 100
+    max_travel_mm: 10000
+    soft_limits: false
+    homing:
+      cycle: 0
+      mpos_mm: 0
+      positive_direction: false
+      seek_mm_per_min: 1000
+      feed_mm_per_min: 500
+      settle_ms: 30
+      seek_scaler: 1.1
+      feed_scaler: 1.1
+    motor0:
+      limit_neg_pin: NO_PIN
+      limit_pos_pin: NO_PIN
+      limit_all_pin: gpio.14:low:pu
+      pulloff_mm: 3
+      standard_stepper:
+        step_pin: gpio.16
+        direction_pin: gpio.17
+  z:
+    # J4 forearm roll, gear 4
+    steps_per_mm: 35.556
+    max_rate_mm_per_min: 4000
+    acceleration_mm_per_sec2: 300
+    max_travel_mm: 10000
+    soft_limits: false
+    homing:
+      cycle: 0
+      mpos_mm: 0
+      positive_direction: true
+      seek_mm_per_min: 1500
+      feed_mm_per_min: 750
+      settle_ms: 30
+      seek_scaler: 1.1
+      feed_scaler: 1.1
+    motor0:
+      limit_neg_pin: NO_PIN
+      limit_pos_pin: NO_PIN
+      limit_all_pin: gpio.15:low:pu
+      pulloff_mm: 3
+      standard_stepper:
+        step_pin: gpio.18
+        direction_pin: gpio.19
+pwm:
+  pwm_hz: 50
+  output_pin: gpio.2
+  speed_map: 0=5% 1000=10%

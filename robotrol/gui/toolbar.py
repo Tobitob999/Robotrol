@@ -8,12 +8,37 @@ dropdown, backend selector, and theme toggle.
 
 from __future__ import annotations
 
+import threading
 import tkinter as tk
 from tkinter import ttk
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     pass  # app protocol would go here
+
+
+# ── Firmware detection helpers ─────────────────────────────────────────────────
+
+def _parse_fw(lines: list) -> str:
+    for line in lines:
+        if "FluidNC" in line:
+            try:
+                return "FluidNC" + line.split("FluidNC")[1].split("]")[0].strip()
+            except IndexError:
+                return "FluidNC"
+        if "[VER:" in line:
+            try:
+                return "GRBL " + line.split("[VER:")[1].split(":")[0]
+            except IndexError:
+                return "GRBL"
+    return ""
+
+
+def _parse_state(lines: list) -> str:
+    for line in lines:
+        if line.startswith("<"):
+            return line.lstrip("<").split("|")[0]
+    return ""
 
 # ── Defaults ──────────────────────────────────────────────────────────────────
 
@@ -101,6 +126,23 @@ class ToolbarFrame(ttk.Frame):
         )
         self.conn_label.pack(side=tk.RIGHT, padx=8)
 
+        # --- Firmware / type label (right-aligned, filled after detection) ---
+        self._fw_var = tk.StringVar(value="")
+        self._fw_label = tk.Label(
+            self, textvariable=self._fw_var,
+            font=("Consolas", 8), anchor="e", width=28,
+        )
+        self._fw_label.pack(side=tk.RIGHT, padx=(0, 2))
+
+        # --- Gamepad-mode label (right-aligned, mirrors v7.3 _gp_mode_lbl) ---
+        self.gp_mode_var = tk.StringVar(value="GP: Normal")
+        self.gp_mode_label = tk.Label(
+            self, textvariable=self.gp_mode_var,
+            bg="#455a64", fg="white", padx=7, pady=2,
+            font=("", 8, "bold"), relief="flat", cursor="hand2",
+        )
+        self.gp_mode_label.pack(side=tk.RIGHT, padx=(2, 4))
+
     # ── Public helpers ────────────────────────────────────────────────────
 
     def refresh_ports(self) -> None:
@@ -124,8 +166,11 @@ class ToolbarFrame(ttk.Frame):
         """Update the connection status label."""
         if connected:
             self.conn_label.configure(text="Connected", foreground="#2e7d32")
+            self._fw_var.set("detecting…")
+            self._fw_label.configure(foreground="#aaaaaa")
         else:
             self.conn_label.configure(text="Disconnected", foreground="#b71c1c")
+            self._fw_var.set("")
 
     # ── Callbacks ─────────────────────────────────────────────────────────
 
@@ -139,18 +184,117 @@ class ToolbarFrame(ttk.Frame):
         baud = int(self.combo_baud.get())
         backend_key = _BACKEND_MAP.get(self.combo_backend.get(), "fluidnc")
 
+        # Opening a COM port can block for seconds (flaky USB / driver), so
+        # do it off the GUI thread and finish in _on_connect_done().
+        if getattr(self, "_connecting", False):
+            return
+        self._connecting = True
+        self.conn_label.configure(text="Connecting…", foreground="#aaaaaa")
+
+        def _work():
+            exc = None
+            try:
+                self.app.serial_client.set_backend(backend_key)
+                self.app.serial_client.connect(port, baud)
+            except (OSError, ValueError) as e:  # SerialException is an OSError
+                exc = e
+            try:
+                self.after(0, self._on_connect_done, port, baud, backend_key, exc)
+            except (tk.TclError, RuntimeError):
+                pass  # window already closed
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _on_connect_done(self, port, baud, backend_key, exc) -> None:
+        self._connecting = False
+        if exc is not None:
+            self.set_connected(False)
+            print(f"[ERROR] Connect: {exc}")
+            return
         try:
-            self.app.serial_client.set_backend(backend_key)
-            self.app.serial_client.connect(port, baud)
             self.set_connected(True)
             print(f"[INFO] Connected to {port} @ {baud} Backend={backend_key}")
 
             # Notify app if callback exists
             if hasattr(self.app, "on_connected"):
                 self.app.on_connected()
+
+            # Firmware/type detection in background
+            sc = self.app.serial_client
+            threading.Thread(
+                target=self._detect_firmware, args=(sc,), daemon=True
+            ).start()
         except (OSError, ValueError) as exc:
             self.set_connected(False)
             print(f"[ERROR] Connect: {exc}")
+
+    def _detect_firmware(self, sc) -> None:
+        """Background: poll ? for up to 6 s, then query $I for firmware info."""
+        POLL_MAX = 6
+        FW_TIMEOUT = 3.0
+
+        collected: list = []
+        alive_evt = threading.Event()
+        ok_evt = threading.Event()
+
+        def _listener(line: str) -> None:
+            s = line.strip()
+            if not s:
+                return
+            collected.append(s)
+            if s.startswith("<"):
+                alive_evt.set()
+            low = s.lower()
+            if low == "ok" or low.startswith("error"):
+                ok_evt.set()
+
+        sc.listeners.append(_listener)
+        got_alive = False
+        try:
+            for _ in range(POLL_MAX):
+                if sc.ser is None or not sc.ser.is_open:
+                    break
+                alive_evt.clear()
+                try:
+                    sc.send_line("?")
+                except Exception:
+                    break
+                if alive_evt.wait(timeout=1.0):
+                    got_alive = True
+                    break
+
+            if got_alive and getattr(sc, "backend_type", "") != "custom":
+                ok_evt.clear()
+                try:
+                    sc.send_line("$I")
+                    ok_evt.wait(timeout=FW_TIMEOUT)
+                except Exception:
+                    pass
+        finally:
+            try:
+                sc.listeners.remove(_listener)
+            except ValueError:
+                pass
+
+        fw = _parse_fw(collected)
+        state = _parse_state(collected)
+
+        if not got_alive:
+            text = "no response"
+            color = "#ff9800"
+        else:
+            low_state = state.lower()
+            parts = [p for p in [fw, state] if p]
+            text = "  |  ".join(parts) if parts else "responded"
+            if low_state.startswith("alarm"):
+                color = "#ff9800"
+            elif low_state in ("run", "hold", "home", "jog"):
+                color = "#2196f3"
+            else:
+                color = "#4caf50"
+
+        self._fw_label.after(0, self._fw_var.set, text)
+        self._fw_label.after(0, self._fw_label.configure, {"foreground": color})
 
     def _on_disconnect(self) -> None:
         """Disconnect from the serial port."""

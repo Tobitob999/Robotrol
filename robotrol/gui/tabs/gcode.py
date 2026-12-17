@@ -17,6 +17,8 @@ import tkinter.scrolledtext as scrolledtext
 from tkinter import ttk
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from robotrol.gui.speed import link_feed_to_slider
+
 
 # ---------------------------------------------------------------------------
 # Vector helpers (pure functions, no dependencies)
@@ -174,6 +176,7 @@ class GCodeTab(ttk.Frame):
         self.plane_center_j = tk.DoubleVar(value=0.0)
         self.plane_w = tk.DoubleVar(value=0.0)
         self.plane_feed = tk.DoubleVar(value=3000.0)
+        link_feed_to_slider(app, self.plane_feed)
         self.plane_seg_len = tk.DoubleVar(value=2.0)
 
         # ── Tk variables — G-code file interpreter ───────────────────────
@@ -475,53 +478,40 @@ class GCodeTab(ttk.Frame):
     # Arc execution / queuing
     # ══════════════════════════════════════════════════════════════════════
 
-    def _arc_send(self) -> None:
+    def _arc_plan(self) -> Optional[Tuple[List[str], Optional[List[float]], int]]:
+        """Plan the plane arc as consecutive LIN segments (IK-validated)."""
         data = self._arc_points()
         if not data:
-            return
-        if not hasattr(self.app, "kinematics_tabs"):
+            return None
+        kt = getattr(self.app, "kinematics_tabs", None)
+        if kt is None or not hasattr(kt, "plan_tcp_path"):
             self._log("Plane arc: no kinematics available.")
-            return
+            return None
         pts, rpy, feed = data
         roll, pitch, yaw = rpy
-        ok_count = 0
-        for x, y, z in pts:
-            ok = self.app.kinematics_tabs.move_tcp_pose(
-                x, y, z, roll, pitch, yaw,
-                feed=feed, allow_out_of_limits=False,
-            )
-            if not ok:
-                self._log("Plane arc aborted (IK/limits).")
-                break
-            ok_count += 1
-        self._log(f"Plane arc sent: {ok_count}/{len(pts)} segments.")
+        res = kt.plan_tcp_path([(x, y, z, roll, pitch, yaw) for x, y, z in pts], feed=feed)
+        if not res:
+            self._log("Plane arc aborted (IK/limits) — nothing sent.")
+            return None
+        lines, q_end = res
+        return lines, q_end, len(pts)
+
+    def _arc_send(self) -> None:
+        plan = self._arc_plan()
+        if not plan:
+            return
+        lines, q_end, n_pts = plan
+        if self.app.kinematics_tabs.stream_motion(lines, q_end):
+            self._log(f"Plane arc streaming: {n_pts} points, {len(lines)} segments.")
 
     def _arc_queue(self) -> None:
-        data = self._arc_points()
-        if not data:
+        plan = self._arc_plan()
+        if not plan:
             return
-        if (
-            not hasattr(self.app, "kinematics_tabs")
-            or not hasattr(self.app.kinematics_tabs, "preview_tcp_gcode")
-        ):
-            self._log("Plane arc: no preview/queue available.")
-            return
-        pts, rpy, feed = data
-        roll, pitch, yaw = rpy
-        count = 0
-        for x, y, z in pts:
-            res = self.app.kinematics_tabs.preview_tcp_gcode(
-                x, y, z, roll, pitch, yaw, feed=feed,
-            )
-            if not res or not res.get("gcode"):
-                self._log("Plane arc queue aborted (preview failed).")
-                break
-            if res.get("ok") is False:
-                self._log("Plane arc queue aborted (limits).")
-                break
-            self.app.enqueue(res["gcode"])
-            count += 1
-        self._log(f"Plane arc queued: {count}/{len(pts)} segments.")
+        lines, _q_end, n_pts = plan
+        for ln in lines:
+            self.app.enqueue(ln)
+        self._log(f"Plane arc queued: {n_pts} points, {len(lines)} segments.")
 
     def _arc_queue_native(self) -> None:
         arc = self._arc_data()
@@ -728,6 +718,7 @@ class GCodeTab(ttk.Frame):
                 wx, wy, wz = world_xyz(u1, v1, w1)
                 ok = self.app.kinematics_tabs.move_tcp_pose(
                     wx, wy, wz, roll, pitch, yaw, feed=feed,
+                    linear=True, wait=True,
                 )
                 if not ok:
                     return False
@@ -785,6 +776,7 @@ class GCodeTab(ttk.Frame):
                     wx, wy, wz = world_xyz(uu, vv, w1)
                     ok = self.app.kinematics_tabs.move_tcp_pose(
                         wx, wy, wz, roll, pitch, yaw, feed=feed,
+                        linear=True, wait=True,
                     )
                     if not ok:
                         return False

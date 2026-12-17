@@ -82,6 +82,11 @@ def fk6_forward_mm(
         Ti = _dh_transform(th, d, a, al)
         T = _matmul4(T, Ti)
 
+    # Flange -> TCP (optional tool)
+    tool = dh_model.tool_matrix if dh_model is not None else None
+    if tool is not None:
+        T = _matmul4(T, tool)
+
     # Position
     x = T[0][3]
     y = T[1][3]

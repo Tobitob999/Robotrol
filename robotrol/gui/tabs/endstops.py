@@ -2,6 +2,8 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import ttk
 
+from robotrol.config.limits import parse_axis_limits
+
 AXES = ["X", "Y", "Z", "A", "B", "C"]
 
 
@@ -74,14 +76,14 @@ class EndstopsTab(ttk.Frame):
 
     def _effective_limits(self, axis: str) -> tuple[float, float]:
         """Return (min, max) for *axis* from the current profile, or defaults."""
-        section = self.app.get_profile_section("endstops")
-        if section and axis in section:
-            entry = section[axis]
-            return float(entry.get("min", -180.0)), float(entry.get("max", 180.0))
-        return -180.0, 180.0
+        return parse_axis_limits(self.app.get_profile_section("endstops"))[axis]
 
     def _gather_data(self) -> dict:
-        """Collect current var values into a dict suitable for profile storage."""
+        """Collect current var values in the profile format (version/units/axes)."""
+        section = self.app.get_profile_section("endstops")
+        out = {"version": 1, "units": "deg"}
+        if isinstance(section, dict):
+            out.update({k: v for k, v in section.items() if k not in AXES})
         data: dict = {}
         for ax, (vmin, vmax) in self.endstop_vars.items():
             try:
@@ -92,8 +94,9 @@ class EndstopsTab(ttk.Frame):
                 hi = float(vmax.get())
             except ValueError:
                 hi = 180.0
-            data[ax] = {"min": lo, "max": hi}
-        return data
+            data[ax] = {"min": min(lo, hi), "max": max(lo, hi)}
+        out["axes"] = data
+        return out
 
     def _set_from_current(self, axis: str, which: str):
         """Set min or max to the current axis position reported by the app."""
@@ -110,23 +113,28 @@ class EndstopsTab(ttk.Frame):
 
     def _apply(self):
         """Push current endstop values into the running app (no persistent save)."""
-        data = self._gather_data()
-        self.app.set_profile_section("endstops", data)
+        self._store(save=False)
+
+    def _store(self, save: bool):
+        self.app.set_profile_section("endstops", self._gather_data(), save=save)
+        update = getattr(self.app, "update_axis_limits", None)
+        if callable(update):
+            update()
 
     def _save(self):
         """Persist endstop limits to the profile."""
-        data = self._gather_data()
-        self.app.set_profile_section("endstops", data)
+        self._store(save=True)
 
     def _load(self):
         """Reload endstop limits from the profile into the UI vars."""
-        section = self.app.get_profile_section("endstops")
-        if not section:
-            return
+        self.show_profile_limits()
+
+    def show_profile_limits(self):
+        """Show the limits of the active profile (also after a profile change)."""
         for ax, (vmin, vmax) in self.endstop_vars.items():
-            entry = section.get(ax, {})
-            vmin.set(f"{float(entry.get('min', -180.0)):.3f}")
-            vmax.set(f"{float(entry.get('max', 180.0)):.3f}")
+            lo, hi = self._effective_limits(ax)
+            vmin.set(f"{lo:.3f}")
+            vmax.set(f"{hi:.3f}")
 
     def _reset(self):
         """Reset all axes to default limits (-180 / +180)."""

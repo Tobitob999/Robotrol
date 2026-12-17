@@ -16,3 +16,9 @@ def moveo_profile(base_dir):
     import json
     with open(base_dir / "profiles" / "Moveo.json") as f:
         return json.load(f)
+
+@pytest.fixture
+def parol6_profile(base_dir):
+    import json
+    with open(base_dir / "profiles" / "PAROL6.json") as f:
+        return json.load(f)
