@@ -113,4 +113,5 @@ Achtung Zeilenenden: `.gitattributes` normalisiert auf LF, und viele Dateien hab
 | Datum | Wer | Stand / Ergebnis | Nächster Schritt |
 |-------|-----|------------------|------------------|
 | 2026-12-17 | Claude (Windows) | Protokoll erstellt, Code-Stand analysiert, Architektur festgelegt (X-Kiosk + tkinter-Pendant) | Besitzer: Pi aufsetzen (Teil A), offene Punkte klären |
+| 2026-12-18 | Claude (Windows) | Weg (a) erledigt: Stand auf Branch `pi-pendant` gepusht (a404212), 168 Tests grün. Auf dem Pi: `git clone -b pi-pendant https://github.com/Tobitob999/Robotrol.git` | Linux-Claude: Teil B, Schritt 1 |
 | | | | |
